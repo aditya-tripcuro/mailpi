@@ -357,7 +357,7 @@ def storage_report(fresh_du: bool = False) -> dict:
             return {"bytes": 0, "files": 0}
         import subprocess
 
-        path = Path.home() / "Mail" / name
+        path = config.MAIL_ROOT / name
         if not path.exists():
             return {"bytes": 0, "files": 0}
         try:
@@ -386,7 +386,7 @@ def storage_report(fresh_du: bool = False) -> dict:
 
     import shutil as _shutil
 
-    mail_root = Path.home() / "Mail"
+    mail_root = config.MAIL_ROOT
     usage = _shutil.disk_usage(str(mail_root if mail_root.exists() else Path.home()))
     try:
         from . import llm_provider as _llm

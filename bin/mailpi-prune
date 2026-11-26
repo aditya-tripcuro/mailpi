@@ -34,7 +34,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-MAILDIR_ROOT = Path.home() / "Mail"
+MAILDIR_ROOT = Path(os.environ.get("MAILPI_MAIL_ROOT") or (Path.home() / "Mail"))
 DEFAULT_DAYS = 730  # 24 months
 # Honor MAILPI_DATA_DIR like the rest of the app (db.py reads the same env).
 _DATA_DIR = os.environ.get("MAILPI_DATA_DIR") or str(

@@ -123,30 +123,120 @@ def extract_index_fields(msg: Message) -> dict:
     }
 
 
-def _msg_key(rfc822_id: str | None, maildir_key: str) -> str:
-    """Stable dedup key: normalized Message-ID, else the maildir filename key."""
+def _msg_key(rfc822_id: str | None, maildir_key: str, chash: str | None = None) -> str:
+    """Stable dedup key: normalized Message-ID, else the content hash
+    (``ch:<sha256>``, independent of mbsync filenames). The legacy
+    ``mk:<maildir_key>`` form is only produced when no hash is available."""
     if rfc822_id:
         norm = rfc822_id.strip().strip("<>").strip().lower()
         if norm:
             return norm
+    if chash:
+        return f"ch:{chash}"
     return f"mk:{maildir_key}"
+
+
+# ---------------------------------------------------------------------------
+# Durable identity + locations (eng-review T2). `message_ids` survives index
+# rebuilds; `message_locations` records every on-disk copy.
+# ---------------------------------------------------------------------------
+
+
+def _new_mid() -> str:
+    import base64
+    import secrets as _s
+
+    return "m_" + base64.b32encode(_s.token_bytes(16)).decode().rstrip("=").lower()
+
+
+def _ensure_identity(conn, account: str, msg_key: str, chash: str | None) -> tuple[str, str | None]:
+    """Return (mid, stored content_hash) for (account, msg_key), creating it."""
+    row = conn.execute(
+        "SELECT mid, content_hash FROM message_ids WHERE account=? AND msg_key=?",
+        (account, msg_key),
+    ).fetchone()
+    if row is not None:
+        if row[1] is None and chash:
+            conn.execute("UPDATE message_ids SET content_hash=? WHERE mid=?", (chash, row[0]))
+            return row[0], chash
+        return row[0], row[1]
+    mid = _new_mid()
+    conn.execute(
+        "INSERT INTO message_ids(mid, account, msg_key, content_hash, created_at)"
+        " VALUES (?,?,?,?,?)",
+        (mid, account, msg_key, chash, int(time.time())),
+    )
+    return mid, chash
+
+
+def _now_ms() -> int:
+    return time.time_ns() // 1_000_000
+
+
+def _upsert_location(conn, account, disk_folder, maildir_key, mid, rel, chash) -> None:
+    conn.execute(
+        "INSERT INTO message_locations(account, disk_folder, maildir_key, mid, folder,"
+        " path, content_hash, seen_at) VALUES (?,?,?,?,?,?,?,?)"
+        " ON CONFLICT(account, disk_folder, maildir_key) DO UPDATE SET"
+        " mid=excluded.mid, folder=excluded.folder, path=excluded.path,"
+        " content_hash=COALESCE(excluded.content_hash, message_locations.content_hash),"
+        " seen_at=excluded.seen_at",
+        (account, disk_folder, maildir_key, mid,
+         maildir.disk_to_himalaya_folder(disk_folder), rel, chash, _now_ms()),
+    )
+
+
+def _convert_legacy_key(conn, account, disk_folder, maildir_key, new_key) -> tuple[str, str]:
+    """A message with no Message-ID indexed under the legacy ``mk:`` key at this
+    exact location is re-keyed in place to its ``ch:`` key (eng-review R12),
+    keeping its row id (FTS rowid) and identity. Returns (key_to_use, status):
+    status is "none" (no legacy row), "converted", or "collision" (another row
+    already owns the ch: key; the legacy key is kept and reported)."""
+    row = conn.execute(
+        "SELECT id, msg_key FROM messages WHERE account=? AND disk_folder=?"
+        " AND maildir_key=? AND msg_key LIKE 'mk:%'",
+        (account, disk_folder, maildir_key),
+    ).fetchone()
+    if row is None:
+        return new_key, "none"
+    old_key = row[1]
+    clash = conn.execute("SELECT 1 FROM messages WHERE msg_key=?", (new_key,)).fetchone()
+    if clash is not None:
+        log.warning("legacy key %s collides with %s; kept for owner review", old_key, new_key)
+        return old_key, "collision"
+    conn.execute("UPDATE messages SET msg_key=? WHERE id=?", (new_key, row[0]))
+    conn.execute(
+        "UPDATE OR IGNORE message_ids SET msg_key=? WHERE account=? AND msg_key=?",
+        (new_key, account, old_key),
+    )
+    return new_key, "converted"
 
 
 # ---------------------------------------------------------------------------
 # Indexing (write side) — caller controls the transaction/batching.
 # ---------------------------------------------------------------------------
 
+# `msg_key` is still globally UNIQUE until downtime window 1 (eng-review T5)
+# rebuilds it as UNIQUE(account, msg_key). Until then the same message in a
+# second account must NOT take over the row: the WHERE clause keeps `account`
+# fixed (T3 — previously every index pass flipped the row to whichever account
+# was scanned last). The second account's copy is still recorded in
+# message_ids/message_locations, and window 1 materializes its own row.
 _UPSERT_SQL = """
 INSERT INTO messages(msg_key, rfc822_id, account, folder, disk_folder, maildir_key,
-  path, from_text, to_text, subject, body, date_iso, date_ts, size_bytes, indexed_at)
+  path, from_text, to_text, subject, body, date_iso, date_ts, size_bytes, indexed_at,
+  mid, content_hash)
 VALUES(:msg_key,:rfc822_id,:account,:folder,:disk_folder,:maildir_key,
-  :path,:from_text,:to_text,:subject,:body,:date_iso,:date_ts,:size_bytes,:indexed_at)
+  :path,:from_text,:to_text,:subject,:body,:date_iso,:date_ts,:size_bytes,:indexed_at,
+  :mid,:content_hash)
 ON CONFLICT(msg_key) DO UPDATE SET
-  rfc822_id=excluded.rfc822_id, account=excluded.account, folder=excluded.folder,
+  rfc822_id=excluded.rfc822_id, folder=excluded.folder,
   disk_folder=excluded.disk_folder, maildir_key=excluded.maildir_key,
   path=excluded.path, from_text=excluded.from_text, to_text=excluded.to_text,
   subject=excluded.subject, body=excluded.body, date_iso=excluded.date_iso,
-  date_ts=excluded.date_ts, size_bytes=excluded.size_bytes, indexed_at=excluded.indexed_at
+  date_ts=excluded.date_ts, size_bytes=excluded.size_bytes, indexed_at=excluded.indexed_at,
+  mid=excluded.mid, content_hash=excluded.content_hash
+WHERE messages.account = excluded.account
 """
 
 
@@ -156,20 +246,25 @@ def index_message(conn, account: str, disk_folder: str, maildir_key: str, path: 
     Triggers propagate the change to messages_fts automatically. Robust to a
     single malformed/oversized message (logs + returns False)."""
     try:
-        msg = maildir.parse_message(path)
+        raw = path.read_bytes()
+        msg = maildir.parse_bytes(raw)
         fields = extract_index_fields(msg)
-        try:
-            size = path.stat().st_size
-        except OSError:
-            size = 0
+        size = len(raw)
+        chash = maildir.content_hash(raw)
+        rel = maildir.rel_path(path)
+        key = _msg_key(fields["rfc822_id"], maildir_key, chash)
+        if key.startswith("ch:"):
+            key, _ = _convert_legacy_key(conn, account, disk_folder, maildir_key, key)
+        mid, _ = _ensure_identity(conn, account, key, chash)
+        _upsert_location(conn, account, disk_folder, maildir_key, mid, rel, chash)
         params = {
-            "msg_key": _msg_key(fields["rfc822_id"], maildir_key),
+            "msg_key": key,
             "rfc822_id": fields["rfc822_id"],
             "account": account,
             "folder": maildir.disk_to_himalaya_folder(disk_folder),
             "disk_folder": disk_folder,
             "maildir_key": maildir_key,
-            "path": str(path),
+            "path": rel,
             "from_text": fields["from_text"],
             "to_text": fields["to_text"],
             "subject": fields["subject"],
@@ -178,6 +273,8 @@ def index_message(conn, account: str, disk_folder: str, maildir_key: str, path: 
             "date_ts": fields["date_ts"],
             "size_bytes": size,
             "indexed_at": int(time.time()),
+            "mid": mid,
+            "content_hash": chash,
         }
         conn.execute(_UPSERT_SQL, params)
         return True
@@ -407,6 +504,143 @@ def backfill(
     return result
 
 
+def prepass(account: str | None = None, *, progress=None) -> dict:
+    """Online identity/location pre-pass (eng-review T2: R5, R10, R12).
+
+    Walks every Maildir file of every real account (no watermark) while the web
+    app keeps running, in batched transactions, and:
+      * records every on-disk copy in ``message_locations`` (including the
+        second-account copies the global ``msg_key`` dedup dropped);
+      * gives each (account, msg_key) a durable ``mid`` in ``message_ids`` and
+        stamps it plus ``content_hash`` on the matching ``messages`` row;
+      * re-keys legacy ``mk:`` rows to ``ch:`` keys, reporting collisions;
+      * rewrites legacy absolute ``messages.path`` values as relative.
+    It never inserts or deletes ``messages`` rows and never touches the FTS
+    text columns. Idempotent and resumable: a location already hashed is only
+    refreshed (path, seen_at), so a re-run after an interruption is cheap.
+    """
+    from email.parser import BytesHeaderParser
+    from email.policy import default as _policy
+
+    db.migrate()
+    from . import accounts as accounts_mod
+
+    names = [account] if account else accounts_mod.list_real_account_names()
+    batch = max(1, int(config.SEARCH_INDEX_BATCH))
+    started = _now_ms()
+    hdr_parser = BytesHeaderParser(policy=_policy)
+    st = {
+        "files": 0, "hashed": 0, "refreshed": 0, "identities_new": 0,
+        "hash_mismatch": 0, "mk_converted": 0, "mk_collisions": [],
+        "locations_swept": 0, "paths_relativized": 0, "errors": 0,
+    }
+    for acct in names:
+        walked_all = True
+        for disk_folder, folder_dir in maildir.iter_folders(acct):
+            conn = db.connect()
+            try:
+                conn.execute("BEGIN")
+                pending = 0
+                for maildir_key, path, _mtime in maildir.iter_messages(folder_dir):
+                    st["files"] += 1
+                    rel = maildir.rel_path(path)
+                    have = conn.execute(
+                        "SELECT content_hash FROM message_locations WHERE account=?"
+                        " AND disk_folder=? AND maildir_key=?",
+                        (acct, disk_folder, maildir_key),
+                    ).fetchone()
+                    if have is not None and have[0]:
+                        conn.execute(
+                            "UPDATE message_locations SET path=?, seen_at=? WHERE account=?"
+                            " AND disk_folder=? AND maildir_key=?",
+                            (rel, _now_ms(), acct, disk_folder, maildir_key),
+                        )
+                        st["refreshed"] += 1
+                    else:
+                        try:
+                            raw = path.read_bytes()
+                            hdr = hdr_parser.parsebytes(raw)
+                            rid = str(hdr["Message-ID"]) if hdr["Message-ID"] else None
+                        except Exception as exc:  # noqa: BLE001
+                            log.warning("prepass: unreadable %s: %s", path, exc)
+                            st["errors"] += 1
+                            continue
+                        chash = maildir.content_hash(raw)
+                        key = _msg_key(rid, maildir_key, chash)
+                        if key.startswith("ch:"):
+                            key, status = _convert_legacy_key(conn, acct, disk_folder, maildir_key, key)
+                            if status == "converted":
+                                st["mk_converted"] += 1
+                            elif status == "collision":
+                                st["mk_collisions"].append(f"{acct}/{disk_folder}/{maildir_key}")
+                        existed = conn.execute(
+                            "SELECT 1 FROM message_ids WHERE account=? AND msg_key=?", (acct, key)
+                        ).fetchone()
+                        mid, stored_hash = _ensure_identity(conn, acct, key, chash)
+                        if existed is None:
+                            st["identities_new"] += 1
+                        elif stored_hash and stored_hash != chash:
+                            # Same (account, Message-ID), different content: the
+                            # separate-row rule waits for the R4 golden diff.
+                            st["hash_mismatch"] += 1
+                        _upsert_location(conn, acct, disk_folder, maildir_key, mid, rel, chash)
+                        conn.execute(
+                            "UPDATE messages SET mid=?, content_hash=COALESCE(content_hash, ?)"
+                            " WHERE account=? AND msg_key=? AND (mid IS NULL OR mid<>?)",
+                            (mid, chash, acct, key, mid),
+                        )
+                        st["hashed"] += 1
+                    pending += 1
+                    if progress is not None:
+                        progress(st["files"], path)
+                    if pending >= batch:
+                        conn.execute("COMMIT")
+                        conn.execute("BEGIN")
+                        pending = 0
+                conn.execute("COMMIT")
+            except sqlite3.OperationalError as exc:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                if not _is_transient_db_error(exc):
+                    raise
+                # Busy: keep what committed; this account is not fully walked,
+                # so its stale locations are not swept this run.
+                log.warning("prepass: %s/%s busy, will resume next run: %s", acct, disk_folder, exc)
+                walked_all = False
+            finally:
+                conn.close()
+        if walked_all:
+            with db.get_conn() as conn:
+                cur = conn.execute(
+                    "DELETE FROM message_locations WHERE account=? AND seen_at < ?",
+                    (acct, started),
+                )
+                st["locations_swept"] += cur.rowcount or 0
+    # Legacy absolute paths → relative (path is not an FTS column, so this
+    # does not re-index anything). Batched by id range.
+    root = str(maildir.MAILDIR_ROOT).rstrip("/") + "/"
+    with db.get_conn() as conn:
+        top = conn.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0]
+    for lo in range(0, top + 1, 2000):
+        with db.get_conn() as conn:
+            cur = conn.execute(
+                "UPDATE messages SET path = substr(path, ?) WHERE id >= ? AND id < ?"
+                " AND substr(path, 1, ?) = ?",
+                (len(root) + 1, lo, lo + 2000, len(root), root),
+            )
+            st["paths_relativized"] += cur.rowcount or 0
+    with db.get_conn() as conn:
+        st["identities_total"] = conn.execute("SELECT COUNT(*) FROM message_ids").fetchone()[0]
+        st["locations_total"] = conn.execute("SELECT COUNT(*) FROM message_locations").fetchone()[0]
+        st["rows_without_mid"] = conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE mid IS NULL").fetchone()[0]
+        st["identities_without_row"] = conn.execute(
+            "SELECT COUNT(*) FROM message_ids i LEFT JOIN messages m"
+            " ON m.account=i.account AND m.msg_key=i.msg_key WHERE m.id IS NULL"
+        ).fetchone()[0]
+    return st
+
+
 # ---------------------------------------------------------------------------
 # Query grammar + core search (read side)
 # ---------------------------------------------------------------------------
@@ -577,7 +811,7 @@ def _resolve_path(path: str | None, account: str | None, disk_folder: str | None
     root = maildir.MAILDIR_ROOT.resolve()
     # Prefer the stored path if it still exists and is under the maildir root.
     if path:
-        p = Path(path)
+        p = maildir.abs_path(path)
         try:
             rp = p.resolve()
             if rp.is_file() and str(rp).startswith(str(root)):

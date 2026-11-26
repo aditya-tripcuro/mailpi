@@ -2,6 +2,10 @@ import os
 from pathlib import Path
 
 DATA_DIR = Path(os.environ.get("MAILPI_DATA_DIR", Path.home() / ".local" / "share" / "mailpi"))
+# Root of the Maildir mirror (one subdir per account). Stored message paths are
+# relative to this, so the mirror can move (encrypted volume, Docker bind mount)
+# without rewriting the index.
+MAIL_ROOT = Path(os.environ.get("MAILPI_MAIL_ROOT", Path.home() / "Mail"))
 DB_PATH = DATA_DIR / "app.db"
 SECRET_KEY_PATH = DATA_DIR / "secret.key"
 SESSION_COOKIE = "mailpi_session"

@@ -2,7 +2,7 @@ import os
 import tempfile
 from pathlib import Path
 
-from mailpi import secrets
+from mailpi import config, secrets
 
 MBSYNCRC_PATH = Path.home() / ".config" / "isyncrc"
 HIMALAYA_CONFIG_PATH = Path.home() / ".config" / "himalaya" / "config.toml"
@@ -54,8 +54,8 @@ def render_mbsyncrc(accounts: list[dict]) -> str:
             f"Account {name}\n"
             f"\n"
             f"MaildirStore {name}-local\n"
-            f"Path ~/Mail/{name}/\n"
-            f"Inbox ~/Mail/{name}/INBOX\n"
+            f"Path {config.MAIL_ROOT}/{name}/\n"
+            f"Inbox {config.MAIL_ROOT}/{name}/INBOX\n"
             f"SubFolders Verbatim\n"
             f"Flatten .\n"
             f"\n"
@@ -124,7 +124,7 @@ def _render_alias_block(alias: dict, parent: dict, has_alias_smtp_override: bool
     smtp_port = int(alias["smtp_port"])
     parent_name = parent["name"]
     parent_email = _toml_escape(parent["email"])
-    parent_maildir = _toml_escape(str(Path.home() / "Mail" / parent_name))
+    parent_maildir = _toml_escape(str(config.MAIL_ROOT / parent_name))
     # SMTP auth uses alias's secret if there's an override, else parent's.
     if has_alias_smtp_override:
         smtp_auth_cmd = _toml_escape(secrets.passcmd(name, "smtp"))

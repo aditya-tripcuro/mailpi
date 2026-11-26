@@ -9,11 +9,11 @@ import socket
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import db, mbsync, secrets
+from . import config, db, mbsync, secrets
 
 log = logging.getLogger(__name__)
 
-MAILDIR_ROOT = Path.home() / "Mail"
+MAILDIR_ROOT = config.MAIL_ROOT
 
 # Account names become filesystem path segments (Maildir under ~/Mail, secret
 # files under ~/.config/mailpi/secrets/) and are passed to subprocesses. Keep

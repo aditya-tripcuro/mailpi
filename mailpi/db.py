@@ -251,7 +251,7 @@ CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
   INSERT INTO messages_fts(messages_fts, rowid, subject, body, from_text, to_text)
   VALUES ('delete', old.id, old.subject, old.body, old.from_text, old.to_text);
 END;
-CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF subject, body, from_text, to_text ON messages BEGIN
   INSERT INTO messages_fts(messages_fts, rowid, subject, body, from_text, to_text)
   VALUES ('delete', old.id, old.subject, old.body, old.from_text, old.to_text);
   INSERT INTO messages_fts(rowid, subject, body, from_text, to_text)
@@ -416,6 +416,68 @@ def _migrate_search_schema(conn: sqlite3.Connection) -> bool:
         raise
 
 
+IDENTITY_SCHEMA = """
+-- Durable message identity, separate from the rebuildable `messages` search
+-- rows: a rebuild (backfill rebuild=True) deletes `messages` but never these,
+-- so a message keeps its public `mid` forever. One identity per
+-- (account, msg_key): the same Message-ID in two accounts is two identities.
+CREATE TABLE IF NOT EXISTS message_ids (
+  mid           TEXT PRIMARY KEY,               -- opaque random public id, "m_..."
+  account       TEXT NOT NULL,
+  msg_key       TEXT NOT NULL,
+  content_hash  TEXT,                           -- maildir.content_hash of first copy seen
+  created_at    INTEGER NOT NULL,
+  UNIQUE(account, msg_key)
+);
+-- Every on-disk copy of a message (Gmail files one message under INBOX, All
+-- Mail, Important...). Keyed by the stable Maildir location; `path` is
+-- relative to the Maildir root and refreshed on flag renames.
+CREATE TABLE IF NOT EXISTS message_locations (
+  account       TEXT NOT NULL,
+  disk_folder   TEXT NOT NULL,
+  maildir_key   TEXT NOT NULL,
+  mid           TEXT NOT NULL REFERENCES message_ids(mid) ON DELETE CASCADE,
+  folder        TEXT NOT NULL,
+  path          TEXT NOT NULL,
+  content_hash  TEXT,
+  seen_at       INTEGER NOT NULL,              -- epoch milliseconds
+  PRIMARY KEY (account, disk_folder, maildir_key)
+);
+CREATE INDEX IF NOT EXISTS idx_msgloc_mid ON message_locations(mid);
+CREATE INDEX IF NOT EXISTS idx_msgloc_folder ON message_locations(account, folder, mid);
+"""
+
+
+def _migrate_identity(conn: sqlite3.Connection) -> None:
+    """Additive: identity/location tables plus `mid`/`content_hash` columns on
+    `messages` (eng-review T2). Safe to run repeatedly."""
+    conn.executescript(IDENTITY_SCHEMA)
+    # The FTS update trigger must fire only for the columns FTS indexes, so
+    # stamping mid/content_hash or rewriting path never re-indexes bodies.
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='messages_au'"
+    ).fetchone()
+    if row is not None and "UPDATE OF" not in (row[0] or "").upper():
+        conn.executescript(
+            "DROP TRIGGER messages_au;"
+            "CREATE TRIGGER messages_au AFTER UPDATE OF subject, body, from_text, to_text"
+            " ON messages BEGIN"
+            " INSERT INTO messages_fts(messages_fts, rowid, subject, body, from_text, to_text)"
+            " VALUES ('delete', old.id, old.subject, old.body, old.from_text, old.to_text);"
+            " INSERT INTO messages_fts(rowid, subject, body, from_text, to_text)"
+            " VALUES (new.id, new.subject, new.body, new.from_text, new.to_text);"
+            " END;"
+        )
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+    if not cols:
+        return
+    if "mid" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN mid TEXT")
+    if "content_hash" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN content_hash TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_mid ON messages(mid)")
+
+
 def search_index_available() -> bool:
     """True iff the messages_fts virtual table exists (FTS5 present)."""
     with get_conn() as conn:
@@ -437,6 +499,7 @@ def migrate(db_path: Path | str | None = None) -> None:
         _migrate_entity_mentions_envelope_columns(conn)
         _migrate_api_audit_source_ip(conn)
         _migrate_search_schema(conn)
+        _migrate_identity(conn)
         _seed_categories(conn)
     finally:
         conn.close()
@@ -1893,8 +1956,13 @@ def index_delete_missing(existing_paths_by_key: dict[str, str] | None = None) ->
 
     removed = 0
     with get_conn() as conn:
+        from . import maildir as _maildir
+
         rows = conn.execute("SELECT id, path FROM messages").fetchall()
-        gone = [r["id"] for r in rows if not _os.path.exists(r["path"])]
+        gone = [
+            r["id"] for r in rows
+            if not _os.path.exists(str(_maildir.abs_path(r["path"])))
+        ]
         for i in range(0, len(gone), 500):
             batch = gone[i : i + 500]
             conn.execute(

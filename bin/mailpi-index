@@ -18,6 +18,7 @@ Usage:
     mailpi-index --rebuild          # drop the index first, then full build
     mailpi-index --reconcile        # after indexing, drop rows whose .eml is gone
     mailpi-index --stats            # just print index stats and exit
+    mailpi-index --prepass          # online identity/location pre-pass (safe while web runs)
 
 Runs the incremental worker's shared driver with no watermark (full walk).
 """
@@ -59,6 +60,8 @@ def main() -> int:
     ap.add_argument("--rebuild", action="store_true", help="Wipe the index before building.")
     ap.add_argument("--reconcile", action="store_true", help="Drop rows whose .eml no longer exists.")
     ap.add_argument("--stats", action="store_true", help="Print index stats and exit.")
+    ap.add_argument("--prepass", action="store_true",
+                    help="Record stable ids + every on-disk copy; safe while the web app runs.")
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
     args = ap.parse_args()
 
@@ -85,6 +88,19 @@ def main() -> int:
         print(f"raw msg bytes    : {_fmt_bytes(s['raw_bytes'])}")
         for acct, n in s["by_account"].items():
             print(f"  {acct:<20} {n:,}")
+        return 0
+
+    if args.prepass:
+        t0 = time.time()
+        res = search.prepass(account=args.account)
+        res["elapsed_s"] = round(time.time() - t0, 1)
+        if args.json:
+            print(_json.dumps(res))
+        else:
+            for k, v in res.items():
+                print(f"{k:<24} {len(v) if isinstance(v, list) else v}")
+            for item in res["mk_collisions"]:
+                print(f"  legacy-key collision: {item}")
         return 0
 
     started = time.time()

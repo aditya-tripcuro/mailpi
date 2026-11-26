@@ -1004,7 +1004,7 @@ def _account_unreads(account_names: list[str]) -> dict[str, int]:
     naturally report the parent's count when their own dir exists, 0 when
     it doesn't."""
     counts: dict[str, int] = {}
-    mail_root = Path.home() / "Mail"
+    mail_root = config.MAIL_ROOT
     for name in account_names:
         inbox = mail_root / name / "INBOX"
         n = 0
@@ -3064,7 +3064,7 @@ async def dashboard_refresh_storage(request: Request):
     if isinstance(user, RedirectResponse):
         return user
     real_names = accounts_mod.list_real_account_names()
-    mail_root = Path.home() / "Mail"
+    mail_root = config.MAIL_ROOT
     now = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
 
     async def _du(name: str) -> tuple[str, dict]:
