@@ -1,0 +1,46 @@
+{% if envelope.is_thread %}
+<li class="env-row env-thread {% if envelope.is_unread %}unread{% endif %}{% if is_last %} env-row-last{% endif %}"
+    data-thrid="{{ envelope.thrid }}"
+    data-thread-count="{{ envelope.count }}"
+    data-envelope-ids="{{ envelope.envelope_ids|join(',') if envelope.envelope_ids else '' }}"
+    hx-get="/ui/thread/{{ envelope.thrid }}/preview?account={{ account }}&folder={{ folder }}"
+    hx-target="#message-preview"
+    hx-swap="innerHTML"
+    hx-push-url="false"
+    hx-trigger="click">
+  <label class="env-check-wrap" onclick="event.stopPropagation();">
+    <input type="checkbox" class="env-check" value="thr:{{ envelope.thrid }}" aria-label="Select thread">
+  </label>
+  <span class="env-star" aria-hidden="true">☆</span>
+  <div class="env-from">
+    <span class="env-name">{{ envelope.from_name or '(unknown)' }}</span>
+  </div>
+  <div class="env-subject-snippet">
+    <span class="env-subject">{{ envelope.subject or '(no subject)' }}</span>
+    <span class="thread-count" title="{{ envelope.count }} messages in this thread">{{ envelope.count }}</span>
+    {% if envelope.thrid_kind == 'subject' %}<span class="thread-badge" title="Grouped by subject + participants (no Gmail thread id available)">subject-grouped</span>{% endif %}
+    {% if envelope.snippet %}<span class="env-snippet"> — {{ envelope.snippet }}</span>{% endif %}
+  </div>
+  <div class="env-date">{{ envelope.date_rel }}</div>
+</li>
+{% else %}
+<li class="env-row {% if envelope.is_unread %}unread{% endif %}{% if is_last %} env-row-last{% endif %}"
+    data-message-id="{{ envelope.id }}"
+    hx-get="/ui/message/{{ envelope.id }}/preview?account={{ account }}&folder={{ folder }}"
+    hx-target="#message-preview"
+    hx-swap="innerHTML"
+    hx-push-url="false"
+    hx-trigger="click">
+  <label class="env-check-wrap" onclick="event.stopPropagation();">
+    <input type="checkbox" class="env-check" value="{{ envelope.id }}" aria-label="Select message">
+  </label>
+  <span class="env-star {% if envelope.is_flagged %}starred{% endif %}" aria-label="{% if envelope.is_flagged %}Starred{% else %}Not starred{% endif %}">{% if envelope.is_flagged %}★{% else %}☆{% endif %}</span>
+  <div class="env-from">
+    <span class="env-name">{{ envelope.from_name or envelope.from_addr or '(unknown)' }}</span>
+  </div>
+  <div class="env-subject-snippet">
+    <span class="env-subject">{{ envelope.subject or '(no subject)' }}</span>{% if envelope.snippet %}<span class="env-snippet"> — {{ envelope.snippet }}</span>{% endif %}
+  </div>
+  <div class="env-date">{{ envelope.date_rel }}</div>
+</li>
+{% endif %}

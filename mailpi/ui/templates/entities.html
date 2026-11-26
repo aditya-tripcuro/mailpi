@@ -1,0 +1,99 @@
+{% extends "base.html" %}
+{% block title %}Entities — Mailpi{% endblock %}
+{% block content %}
+<section class="page entities-page">
+  <header class="page-header">
+    <h1>Entities</h1>
+    <p class="subtitle">People, organizations, and other entities the agents have learned about.</p>
+  </header>
+
+  <div class="entities-toolbar">
+    <form class="entities-search" action="/ui/entities" method="get" role="search">
+      <input type="search"
+             name="q"
+             value="{{ q or '' }}"
+             placeholder="Search entities…"
+             autocomplete="off"
+             aria-label="Search entities"
+             hx-get="/ui/entities"
+             hx-trigger="keyup changed delay:300ms, search"
+             hx-include="closest form"
+             hx-target="#entities-tbody"
+             hx-swap="innerHTML">
+      <select name="kind"
+              aria-label="Kind filter"
+              onchange="this.form.submit()">
+        <option value="" {% if not kind %}selected{% endif %}>All kinds</option>
+        <option value="person" {% if kind == 'person' %}selected{% endif %}>People</option>
+        <option value="org" {% if kind == 'org' %}selected{% endif %}>Orgs</option>
+        <option value="other" {% if kind == 'other' %}selected{% endif %}>Other</option>
+      </select>
+    </form>
+    <button type="button"
+            class="btn-primary"
+            id="entity-new-btn"
+            onclick="document.getElementById('entity-new-form').classList.toggle('open');">
+      + New entity
+    </button>
+  </div>
+
+  <form id="entity-new-form"
+        class="entity-form {% if form_open %}open{% endif %}"
+        method="post"
+        action="/ui/entities/new">
+    {% if form_error %}<div class="form-error" role="alert">{{ form_error }}</div>{% endif %}
+    <div class="form-row">
+      <label>
+        <span>Canonical name</span>
+        <input type="text" name="canonical_name" required value="{{ (form_data and form_data.canonical_name) or '' }}">
+      </label>
+      <label>
+        <span>Kind</span>
+        <select name="kind">
+          <option value="person" {% if form_data and form_data.kind == 'person' %}selected{% endif %}>person</option>
+          <option value="org" {% if form_data and form_data.kind == 'org' %}selected{% endif %}>org</option>
+          <option value="other" {% if form_data and form_data.kind == 'other' %}selected{% endif %}>other</option>
+        </select>
+      </label>
+    </div>
+    <label>
+      <span>Aliases (comma-separated)</span>
+      <input type="text" name="aliases" value="{{ (form_data and form_data.aliases) or '' }}">
+    </label>
+    <label>
+      <span>Free notes</span>
+      <textarea name="free_notes" rows="3">{{ (form_data and form_data.free_notes) or '' }}</textarea>
+    </label>
+    <label>
+      <span>data_json (JSON object)</span>
+      <textarea name="data_json" rows="4" class="mono">{{ (form_data and form_data.data_json) or '{}' }}</textarea>
+    </label>
+    <div class="form-actions">
+      <button type="submit" class="btn-primary">Create</button>
+      <button type="button" class="btn-secondary"
+              onclick="document.getElementById('entity-new-form').classList.remove('open');">Cancel</button>
+    </div>
+  </form>
+
+  <table class="entities-table" id="entities-table">
+    <thead>
+      <tr>
+        <th>Kind</th>
+        <th>Name</th>
+        <th>Aliases</th>
+        <th>Mentions</th>
+        <th>Updated</th>
+      </tr>
+    </thead>
+    <tbody id="entities-tbody">
+      {% include "_entity_row.html" %}
+    </tbody>
+  </table>
+
+  {% if has_more %}
+  <div class="entities-loadmore">
+    <a href="/ui/entities?offset={{ next_offset }}&kind={{ kind or '' }}" class="btn-link">Load more</a>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

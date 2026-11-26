@@ -1,0 +1,82 @@
+<nav class="account-tree" aria-label="Accounts and folders">
+  {% if accounts %}
+    {% set parents = accounts | rejectattr('alias_of') | list %}
+    <ul class="tree-root">
+      {% for a in parents %}
+        {% set is_sel_account = (a.name == selected_account) %}
+        <li class="tree-account {% if is_sel_account %}selected{% endif %}" data-account="{{ a.name }}">
+          <a href="/ui/inbox?account={{ a.name }}&folder=INBOX"
+             class="tree-account-link"
+             title="{{ a.email }}">
+            <span class="tree-account-name">{{ a.name }}</span>
+            {% if a.is_default %}<span class="badge default" title="Default">●</span>{% endif %}
+            {% set st = (a.status or '') %}
+            {% if st.startswith('error') %}
+              <span class="sync-pill sync-error" title="{{ st }}">●</span>
+            {% elif st == 'syncing' %}
+              <span class="sync-pill sync-syncing" title="syncing…">●</span>
+            {% elif st == 'ok' %}
+              <span class="sync-pill sync-ok" title="ok ({{ a.last_synced_at or 'never' }})">●</span>
+            {% endif %}
+            {% set unread = (account_unreads or {}).get(a.name) %}
+            {% if unread %}<span class="tree-unread">{{ unread }}</span>{% endif %}
+          </a>
+          <button type="button"
+                  class="btn-link tree-sync-now"
+                  data-sync-now="{{ a.name }}"
+                  title="Trigger an mbsync run now (syncs all accounts)">
+            Sync now
+          </button>
+          {% set folders = (account_folders or {}).get(a.name) or [] %}
+          <ul class="tree-folders">
+            {% if folders %}
+              {% for f in folders %}
+                {% set fname = f.name if f is mapping else f %}
+                <li class="tree-folder {% if is_sel_account and selected_folder == fname %}selected{% endif %}">
+                  <a href="/ui/inbox?account={{ a.name }}&folder={{ fname }}">{{ fname }}</a>
+                </li>
+              {% endfor %}
+            {% else %}
+              <li class="tree-folder {% if is_sel_account and (selected_folder == 'INBOX' or not selected_folder) %}selected{% endif %}">
+                <a href="/ui/inbox?account={{ a.name }}&folder=INBOX">INBOX</a>
+              </li>
+            {% endif %}
+          </ul>
+          {# Aliases nested visually under the parent — no separate inbox shown for aliases. #}
+          {% set aliases = accounts | selectattr('alias_of', 'equalto', a.name) | list %}
+          {% if aliases %}
+            <ul class="tree-aliases">
+              {% for al in aliases %}
+                <li class="tree-alias" title="{{ al.email }}">
+                  <span class="tree-alias-arrow">↳</span>
+                  <span class="tree-alias-name">{{ al.name }}</span>
+                </li>
+              {% endfor %}
+            </ul>
+          {% endif %}
+        </li>
+      {% endfor %}
+    </ul>
+  {% else %}
+    <p class="muted small">No accounts yet. <a href="/ui/accounts">Add one</a>.</p>
+  {% endif %}
+
+  {% if categories and selected_account %}
+    <h3 class="tree-section-header">Categories</h3>
+    <ul class="tree-categories">
+      <li class="tree-category {% if not selected_category %}selected{% endif %}">
+        <a href="/ui/inbox?account={{ selected_account }}&folder={{ selected_folder or 'INBOX' }}">All</a>
+      </li>
+      {% for c in categories %}
+        {% set n = (category_counts or {}).get(c.name, 0) %}
+        <li class="tree-category {% if selected_category == c.name %}selected{% endif %}">
+          <a href="/ui/inbox?account={{ selected_account }}&folder={{ selected_folder or 'INBOX' }}&category={{ c.name }}">
+            <span class="cat-dot" style="background:{{ c.color }}"></span>
+            <span class="cat-display">{{ c.display }}</span>
+            {% if n %}<span class="cat-count">{{ n }}</span>{% endif %}
+          </a>
+        </li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+</nav>

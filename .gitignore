@@ -1,0 +1,37 @@
+# Python / tooling
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# Runtime data and secrets — never commit (they live in MAILPI_DATA_DIR / ~/.config)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+secret.key
+*.key
+*.pem
+.env
+*.env
+token.env
+
+# Exported mail data and private evaluation sets
+*.csv
+*.eml
+eval-private/
+
+# Agent / review scratch
+.gstack/
+.zcode/
+.claude/settings.local.json
+
+# Personal, machine-specific files kept out of the public repo
+connect-mcp-prompt.md
+scripts/mailpi-last-hour.py
+scripts/triage_last_hour.py
+scripts/triage_lasthour_maildir.py

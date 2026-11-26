@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""mailpi-doctor — health checks for the mailpi workstation (upgrade 7).
+
+Verifies what a broken deployment usually gets wrong: data-dir permissions,
+decryptable secrets, the sync-hook token, generated mbsync/himalaya configs,
+FTS integrity, DB size/fragmentation, disk space, the web bind address, and
+drift between the repo's systemd units and the installed ones.
+
+Usage:
+    mailpi-doctor            # human-readable
+    mailpi-doctor --json     # machine-readable
+
+Exit codes: 0 = all good, 1 = at least one FAIL (script-friendly).
+"""
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+_REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_REPO))
+
+try:
+    from mailpi import config, crypto, db, secrets as secrets_mod
+except ModuleNotFoundError:
+    _venv_py = _REPO / ".venv" / "bin" / "python"
+    if _venv_py.exists() and not os.environ.get("_MAILPI_REEXEC"):
+        os.environ["_MAILPI_REEXEC"] = "1"
+        os.execv(str(_venv_py), [str(_venv_py), *sys.argv])
+    raise
+
+OK, WARN, FAIL = "ok", "warn", "fail"
+_checks: list[dict] = []
+
+
+def _check(name: str, status: str, detail: str = "") -> None:
+    _checks.append({"check": name, "status": status, "detail": detail})
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="mailpi-doctor", description=__doc__)
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--deep", action="store_true",
+                    help="also run PRAGMA integrity_check (minutes on a big DB)")
+    args = ap.parse_args()
+
+    import shutil
+    import sqlite3
+
+    # --- data dir + DB -------------------------------------------------------
+    config.ensure_data_dir()
+    db.migrate()
+    mode = oct(config.DATA_DIR.stat().st_mode & 0o777)
+    _check("data_dir_permissions", OK if mode == "0o700" else WARN,
+           f"{config.DATA_DIR} is {mode} (want 0700)")
+    db_size = config.DB_PATH.stat().st_size if config.DB_PATH.exists() else 0
+    _check("database_exists", OK if db_size else FAIL,
+           f"{config.DB_PATH} ({db_size / 2**30:.2f} GiB)")
+    if args.deep:
+        try:
+            with db.get_conn() as conn:
+                ok = conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            _check("db_integrity", OK if ok else FAIL)
+        except sqlite3.Error as exc:
+            _check("db_integrity", FAIL, str(exc))
+    else:
+        _check("db_integrity", OK, "skipped (use --deep)")
+    try:
+        from mailpi import maintenance as _m
+
+        frag = _m.db_fragmentation()
+        _check("db_fragmentation",
+               OK if frag < 0.25 else WARN,
+               f"{frag:.1%} — VACUUM would reclaim ~{db_size * frag / 2**20:.0f} MiB")
+    except Exception as exc:
+        _check("db_fragmentation", WARN, str(exc))
+
+    # --- secrets -------------------------------------------------------------
+    with db.get_conn() as conn:
+        accounts = [r["name"] for r in conn.execute("SELECT name FROM accounts")]
+    plain = 0
+    bad = 0
+    for name in accounts:
+        for kind in ("imap", "smtp"):
+            p = Path.home() / ".config" / "mailpi" / "secrets" / f"{name}.{kind}.pass"
+            if not p.exists():
+                continue
+            try:
+                raw = p.read_text().rstrip("\n")
+                if not raw:
+                    continue
+                if crypto.is_encrypted(raw):
+                    crypto.decrypt_stored(raw)
+                else:
+                    plain += 1
+            except Exception:
+                bad += 1
+    if bad:
+        _check("secrets_decryptable", FAIL, f"{bad} secret file(s) undecryptable (was secret.key replaced?)")
+    elif plain:
+        _check("secrets_decryptable", OK,
+               f"{plain} legacy plaintext file(s) — migrate with one web restart (auto)")
+    else:
+        _check("secrets_decryptable", OK, f"{len(accounts)} account(s) encrypted at rest")
+
+    # --- sync-hook token -----------------------------------------------------
+    hook = Path.home() / ".config" / "mailpi" / "sync-hook.token"
+    if hook.exists():
+        mode = oct(hook.stat().st_mode & 0o777)
+        _check("sync_hook_token", OK if mode == "0o600" else WARN, f"perms {mode}")
+    else:
+        _check("sync_hook_token", WARN, "missing — generated on next web start")
+
+    # --- generated configs fresh (PassCmd uses the decrypting helper) --------
+    isyncrc = Path.home() / ".config" / "isyncrc"
+    if isyncrc.exists():
+        uses_helper = "mailpi-pass" in isyncrc.read_text()
+        _check("isyncrc_passcmd", OK if uses_helper else WARN,
+               "uses bin/mailpi-pass" if uses_helper
+               else "still `cat` — configs regenerate on next web start")
+
+    # --- web bind + bootstrap token ------------------------------------------
+    unit = _REPO / "systemd" / "mailpi-web.service"
+    if unit.exists():
+        text = unit.read_text()
+        if "--host 0.0.0.0" in text or "--host ${MAILPI_WEB_HOST}" in text:
+            _check("web_bind", OK, "loopback default (MAILPI_WEB_HOST), TLS via tailscale serve")
+        else:
+            _check("web_bind", WARN, "repo unit may not bind loopback — check ExecStart")
+    installed = Path.home() / ".config" / "systemd" / "user"
+    for svc in ("mailpi-web.service", "mbsync.service", "mailpi-prune.service"):
+        repo_u = _REPO / "systemd" / svc
+        inst_u = installed / svc
+        if repo_u.exists() and not inst_u.exists():
+            _check(f"unit_installed:{svc}", WARN,
+                   "not installed to ~/.config/systemd/user — copy + daemon-reload")
+        elif repo_u.exists() and inst_u.exists() and repo_u.read_text() != inst_u.read_text():
+            _check(f"unit_installed:{svc}", WARN,
+                   "installed unit differs from repo copy — re-copy + daemon-reload")
+        elif repo_u.exists():
+            _check(f"unit_installed:{svc}", OK)
+
+    bootstrap = config.DATA_DIR / "bootstrap-token"
+    if bootstrap.exists():
+        _check("bootstrap_token_file", WARN,
+               "present — it expires in 24h and is single-use; delete when done onboarding agents")
+    else:
+        _check("bootstrap_token_file", OK)
+
+    # --- FTS -----------------------------------------------------------------
+    _check("fts_available", OK if db.search_index_available() else WARN,
+           "" if db.search_index_available() else "search disabled (no FTS5)")
+
+    # --- disk ----------------------------------------------------------------
+    usage = shutil.disk_usage(str(config.DATA_DIR))
+    free_gib = usage.free / 2**30
+    db_gib = db_size / 2**30
+    _check("disk_free", OK if free_gib > max(2.0, db_gib) else WARN,
+           f"{free_gib:.1f} GiB free (DB needs ~{db_gib * 1.1:.1f} GiB to VACUUM)")
+
+    # --- report --------------------------------------------------------------
+    failed = sum(1 for c in _checks if c["status"] == FAIL)
+    warned = sum(1 for c in _checks if c["status"] == WARN)
+    if args.json:
+        print(json.dumps({
+            "status": "fail" if failed else ("warn" if warned else "ok"),
+            "failed": failed, "warned": warned,
+            "checks": _checks,
+        }, indent=2))
+    else:
+        for c in _checks:
+            mark = {"ok": "✔", "warn": "!", "fail": "✘"}[c["status"]]
+            line = f"{mark} {c['check']}"
+            if c["detail"]:
+                line += f" — {c['detail']}"
+            print(line)
+        print(f"\n{len(_checks)} checks: {failed} failed, {warned} warned")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

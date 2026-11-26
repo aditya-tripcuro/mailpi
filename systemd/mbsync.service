@@ -1,0 +1,12 @@
+[Unit]
+Description=mbsync mail synchronization
+
+[Service]
+Type=oneshot
+ExecStartPre=-%h/mailpi/bin/mailpi-sync-hook start
+# Serialize against onboarding's `mbsync <account>` via the shared flock: a
+# concurrent full-fetch of the same account doubles IMAP bandwidth and trips
+# Gmail's [OVERQUOTA] limit. `-n -E 0` = if onboarding holds the lock, skip this
+# cycle cleanly (exit 0, no failure) and let the next tick try.
+ExecStart=/usr/bin/flock -n -E 0 %h/.config/mailpi/mbsync.lock /usr/bin/mbsync -a
+ExecStopPost=-%h/mailpi/bin/mailpi-sync-hook stop ${SERVICE_RESULT}

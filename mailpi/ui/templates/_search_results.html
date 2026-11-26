@@ -1,0 +1,35 @@
+{% if results.error %}
+<p class="search-error" role="alert">{{ results.error }}</p>
+{% elif not results.q %}
+<p class="search-empty muted">Type a query to search your mail.</p>
+{% elif results.total == 0 %}
+<p class="search-empty muted">No messages match “{{ results.q }}”.</p>
+{% else %}
+<p class="search-count muted small">{{ results.total }} result{% if results.total != 1 %}s{% endif %}</p>
+<ul class="search-hits">
+  {% for hit in results.hits %}
+  <li class="search-hit">
+    <a class="search-hit-link" href="{{ hit.open_url }}">
+      <div class="search-hit-top">
+        <span class="search-hit-from">{{ hit.from }}</span>
+        <span class="search-hit-date muted small" title="{{ hit.date_full }}">{{ hit.date }}</span>
+      </div>
+      <div class="search-hit-subject">{{ hit.subject }}</div>
+      {% if hit.snippet %}<div class="search-hit-snippet muted">{{ hit.snippet|safe }}</div>{% endif %}
+      <div class="search-hit-loc muted small">
+        <span class="search-hit-account">{{ hit.account }}</span>
+        <span class="search-hit-folder">{{ hit.folder }}</span>
+      </div>
+    </a>
+  </li>
+  {% endfor %}
+</ul>
+{% if results.has_more %}
+<div class="search-more">
+  <button type="button" class="btn-secondary"
+          hx-get="/ui/search/results?q={{ results.q|urlencode }}&account={{ results.selected_account|urlencode }}&page={{ results.next_page }}"
+          hx-target="#search-results"
+          hx-swap="innerHTML">Load more</button>
+</div>
+{% endif %}
+{% endif %}

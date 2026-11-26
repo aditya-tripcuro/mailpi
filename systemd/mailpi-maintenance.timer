@@ -1,0 +1,10 @@
+[Unit]
+Description=Run mailpi maintenance nightly
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+Persistent=true
+RandomizedDelaySec=600
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""systemd ExecStartPre/ExecStopPost hook for mbsync.service.
+
+Called twice per sync cycle: once at start (marks accounts 'syncing'), once
+at stop (marks 'ok' on success, 'error' on failure).
+
+Reads a shared-secret token from ~/.config/mailpi/sync-hook.token (generated
+by mailpi-web on first boot) and POSTs it as a bearer to the mailpi-web
+sync-hook endpoint. Default target is http://127.0.0.1:<port> — loopback
+traffic never leaves the host, so no TLS is needed and nothing has to be
+certificate-pinned. Override with MAILPI_WEB_URL (e.g. a tailnet HTTPS URL)
+when web runs on another host; HTTPS targets get full certificate
+verification.
+
+Usage:
+    mailpi-sync-hook start
+    mailpi-sync-hook stop $SERVICE_RESULT
+
+The second arg for `stop` is systemd's $SERVICE_RESULT ("success", "exit-code",
+"signal", etc). Anything other than "success" is treated as error.
+"""
+import json
+import os
+import sys
+import urllib.request
+from pathlib import Path
+
+
+def _read_token() -> str:
+    p = Path.home() / ".config" / "mailpi" / "sync-hook.token"
+    try:
+        return p.read_text().strip()
+    except OSError:
+        return ""
+
+
+def _base_url() -> str:
+    # Default: same-host loopback. MAILPI_WEB_URL overrides for split hosts.
+    url = os.environ.get("MAILPI_WEB_URL")
+    if url:
+        return url.rstrip("/")
+    port = os.environ.get("MAILPI_WEB_PORT", "9999")
+    return f"http://127.0.0.1:{port}"
+
+
+def _post(payload: dict, path: str = "/ui/internal/sync-hook") -> int:
+    token = _read_token()
+    if not token:
+        sys.stderr.write("[mailpi-sync-hook] missing token; skipping\n")
+        return 0  # don't fail the systemd unit
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        f"{_base_url()}{path}",
+        data=data,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    # Default SSL context: full certificate verification for https targets.
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status
+    except Exception as exc:
+        sys.stderr.write(f"[mailpi-sync-hook] post failed: {exc}\n")
+        return 0
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        sys.stderr.write("usage: mailpi-sync-hook <start|stop> [service-result]\n")
+        return 2
+    phase = sys.argv[1]
+    if phase == "start":
+        _post({"event": "start"})
+    elif phase == "stop":
+        result = sys.argv[2] if len(sys.argv) > 2 else "success"
+        ok = (result == "success")
+        _post({
+            "event": "stop",
+            "ok": ok,
+            "service_result": result,
+        })
+        if ok:
+            # Trigger classification of new envelopes. Best-effort; the
+            # endpoint short-circuits if nothing to classify.
+            _post({}, path="/ui/internal/classify-new")
+    else:
+        sys.stderr.write(f"unknown phase: {phase!r}\n")
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

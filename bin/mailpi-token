@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""mailpi-token — mint, list, and revoke mailpi API bearer tokens.
+
+A headless CLI for provisioning per-agent API keys (Hermes-like agents,
+cron jobs, scripts, mobile shortcuts) without the web UI. It writes directly
+to the mailpi SQLite DB via ``mailpi.tokens`` — the same code path the
+``/ui/settings`` page uses — so mailpi-web does not need to be running.
+
+Usage:
+    mailpi-token mint <label> [--scope read|write] [--ttl-days N] [--note TEXT]
+    mailpi-token list
+    mailpi-token revoke <hash-prefix>
+    mailpi-token revoke --label <label>
+    mailpi-token gc
+
+The minted token's plaintext is printed exactly once and never stored (only
+its SHA-256 hash is). Copy it immediately.
+
+Runs under the system Python: ``mailpi.tokens`` is dependency-light
+(stdlib + mailpi.db only), so no virtualenv is required.
+"""
+import argparse
+import sys
+from pathlib import Path
+
+# Put the repo root on sys.path so `import mailpi.*` resolves when this
+# script is run directly (bin/ is a sibling of the mailpi/ package).
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from mailpi import db, tokens  # noqa: E402
+
+
+def _cmd_mint(args: argparse.Namespace) -> int:
+    ttl = args.ttl_days * 86400 if args.ttl_days and args.ttl_days > 0 else None
+    try:
+        t = tokens.mint(args.label, args.scope, ttl_seconds=ttl, note=args.note)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(f"label:   {t['label']}")
+    print(f"scope:   {t['scope']}")
+    print(f"expires: {t['expires_at'] or 'never'}")
+    if t["note"]:
+        print(f"note:    {t['note']}")
+    print(f"hash:    {t['hash_prefix']}")
+    print()
+    print("token (shown once - copy it now):")
+    print(f"  {t['plaintext']}")
+    return 0
+
+
+def _cmd_list(_args: argparse.Namespace) -> int:
+    rows = tokens.list_tokens()
+    if not rows:
+        print("no tokens")
+        return 0
+    print(
+        f"{'PREFIX':<14}{'LABEL':<24}{'SCOPE':<7}"
+        f"{'EXPIRES':<26}{'LAST USED':<26}NOTE"
+    )
+    for r in rows:
+        print(
+            f"{r['hash_prefix']:<14}"
+            f"{(r['label'] or ''):<24}"
+            f"{(r['scope'] or ''):<7}"
+            f"{(r['expires_at'] or 'never'):<26}"
+            f"{(r['last_used_at'] or '-'):<26}"
+            f"{r['note'] or ''}"
+        )
+    return 0
+
+
+def _cmd_revoke(args: argparse.Namespace) -> int:
+    try:
+        if args.label:
+            n = tokens.revoke_label(args.label)
+            target = f"label {args.label!r}"
+        elif args.prefix:
+            n = tokens.revoke(args.prefix)
+            target = f"prefix {args.prefix!r}"
+        else:
+            print("error: give a hash-prefix or --label", file=sys.stderr)
+            return 2
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(f"revoked {n} token(s) matching {target}")
+    return 0 if n > 0 else 1
+
+
+def _cmd_gc(_args: argparse.Namespace) -> int:
+    n = tokens.gc_expired()
+    print(f"deleted {n} expired token(s)")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="mailpi-token", description="Manage mailpi API bearer tokens."
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_mint = sub.add_parser("mint", help="issue a new token")
+    p_mint.add_argument("label", help="human label, e.g. the agent name")
+    p_mint.add_argument(
+        "--scope", choices=list(tokens.VALID_SCOPES), default="read"
+    )
+    p_mint.add_argument(
+        "--ttl-days", type=int, default=0,
+        help="expiry in whole days (0 or omitted = never expires)",
+    )
+    p_mint.add_argument("--note", default="", help="free-text provenance note")
+    p_mint.set_defaults(func=_cmd_mint)
+
+    p_list = sub.add_parser("list", help="list all tokens")
+    p_list.set_defaults(func=_cmd_list)
+
+    p_rev = sub.add_parser("revoke", help="revoke by hash-prefix or --label")
+    p_rev.add_argument(
+        "prefix", nargs="?", help="token hash prefix (4-64 hex chars)"
+    )
+    p_rev.add_argument(
+        "--label", help="revoke every token carrying this exact label"
+    )
+    p_rev.set_defaults(func=_cmd_revoke)
+
+    p_gc = sub.add_parser("gc", help="delete every expired token")
+    p_gc.set_defaults(func=_cmd_gc)
+
+    args = parser.parse_args(argv)
+    # Idempotent — ensures api_tokens (incl. the note column) exists even on
+    # a box where mailpi-web has never run.
+    db.migrate()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

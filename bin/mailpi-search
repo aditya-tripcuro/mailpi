@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""mailpi-search — query the local full-text mail index from the terminal.
+
+Searches the SQLite FTS5 index built by `bin/mailpi-index` (and kept fresh at
+sync time). Reads the DB directly — mailpi-web does not need to be running.
+
+Query grammar (same as the MCP tool / HTTP API):
+    bare words           full-text across subject, body, from, to
+    from:foo             match the From field
+    to:foo               match the To/Cc fields
+    subject:foo          match the Subject
+    body:foo             match the body
+    account:NAME         restrict to one account
+    folder:INBOX         restrict to one folder (himalaya-style name)
+    after:YYYY-MM-DD      on/after date        (alias: since:)
+    before:YYYY-MM-DD     strictly before date (alias: until:)
+    "quoted phrase"      phrase match          trailing * = prefix match
+
+Usage:
+    mailpi-search invoice from:amazon after:2026-05-01
+    mailpi-search --limit 40 account:work "flight booking"
+    mailpi-search --json refund
+"""
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+_REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_REPO))
+
+try:
+    import bleach  # noqa: F401
+except ModuleNotFoundError:
+    _venv_py = _REPO / ".venv" / "bin" / "python"
+    if _venv_py.exists() and not os.environ.get("_MAILPI_REEXEC"):
+        os.environ["_MAILPI_REEXEC"] = "1"
+        os.execv(str(_venv_py), [str(_venv_py), *sys.argv])
+    raise
+
+_MARK = re.compile(r"</?mark>")
+
+
+def _plain(s: str) -> str:
+    return _MARK.sub("", s or "")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="mailpi-search", description="Search local mail index.")
+    ap.add_argument("query", nargs="+", help="Query terms + filters (see --help).")
+    ap.add_argument("--account", help="Restrict to an account.")
+    ap.add_argument("--folder", help="Restrict to a folder.")
+    ap.add_argument("--after", help="On/after YYYY-MM-DD.")
+    ap.add_argument("--before", help="Before YYYY-MM-DD.")
+    ap.add_argument("--limit", type=int, default=25)
+    ap.add_argument("--offset", type=int, default=0)
+    ap.add_argument("--json", action="store_true", help="Emit raw JSON.")
+    args = ap.parse_args()
+
+    from mailpi import db, search
+
+    db.migrate()
+    res = search.search_messages(
+        " ".join(args.query),
+        account=args.account, folder=args.folder,
+        after=args.after, before=args.before,
+        limit=args.limit, offset=args.offset,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2, default=str))
+        return 0
+
+    if res.get("error"):
+        sys.stderr.write(f"error: {res['error']}\n")
+        return 3
+    hits = res["hits"]
+    print(f"{res['total']:,} match(es); showing {len(hits)}")
+    for h in hits:
+        date = (h["date"] or "")[:10]
+        loc = f"{h['account']}/{h['folder']}"
+        frm = (h["from"] or "")[:32]
+        subj = (h["subject"] or "(no subject)")[:60]
+        print(f"\n\033[1m{date}\033[0m  \033[36m{loc}\033[0m  {frm}")
+        print(f"  {subj}")
+        snip = _plain(h["snippet"]).replace("\n", " ")
+        if snip:
+            print(f"  \033[2m{snip[:160]}\033[0m")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

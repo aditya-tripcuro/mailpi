@@ -1,0 +1,8 @@
+[Unit]
+Description=Mailpi maildir age-based prune (local-only)
+
+[Service]
+Type=oneshot
+ExecStart=%h/mailpi/bin/mailpi-prune
+Nice=10
+IOSchedulingClass=idle

@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""mailpi-pass — print an account's stored password.
+
+Used by mbsync/himalaya via PassCmd/AuthCmd (see mailpi.secrets.passcmd):
+password files under ~/.config/mailpi/secrets/ are Fernet-encrypted at rest,
+so a shell `cat` no longer works; this helper decrypts and prints instead.
+
+Usage:
+    mailpi-pass <account> <imap|smtp>
+"""
+import os
+import sys
+from pathlib import Path
+
+_REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_REPO))
+
+# The decrypt path needs `cryptography`, which lives in the venv. Probe it
+# BEFORE importing mailpi — a bare system python can import the (pure-python)
+# package but then blow up deep inside crypto, bypassing this guard.
+try:
+    import cryptography  # noqa: F401
+    from mailpi import crypto, secrets
+except ModuleNotFoundError:
+    _venv_py = _REPO / ".venv" / "bin" / "python"
+    if _venv_py.exists() and not os.environ.get("_MAILPI_REEXEC"):
+        os.environ["_MAILPI_REEXEC"] = "1"
+        os.execv(str(_venv_py), [str(_venv_py), *sys.argv])
+    raise
+
+
+def main() -> int:
+    if len(sys.argv) != 3 or sys.argv[2] not in ("imap", "smtp"):
+        sys.stderr.write("usage: mailpi-pass <account> <imap|smtp>\n")
+        return 2
+    account, kind = sys.argv[1], sys.argv[2]
+    try:
+        pw = secrets.retrieve("himalaya", account, kind)
+    except ValueError as exc:
+        sys.stderr.write(f"[mailpi-pass] {exc}\n")
+        return 1
+    if pw is None:
+        sys.stderr.write(f"[mailpi-pass] no stored {kind} password for {account!r}\n")
+        return 1
+    sys.stdout.write(pw)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

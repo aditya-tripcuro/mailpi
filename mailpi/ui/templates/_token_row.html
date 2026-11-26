@@ -1,0 +1,19 @@
+<tr id="token-{{ token.hash_prefix }}">
+  <td>{{ token.label }}</td>
+  <td><span class="scope-badge scope-{{ token.scope }}">{{ token.scope }}</span></td>
+  <td class="muted small">{{ token.note or "—" }}</td>
+  <td class="muted small">{{ token.created_at }}</td>
+  <td class="muted small">{{ token.last_used_at or "—" }}</td>
+  <td class="muted small">{{ token.expires_at or "never" }}</td>
+  <td class="cell-actions">
+    <button
+      type="button"
+      class="btn-icon btn-danger"
+      hx-post="/ui/settings/tokens/{{ token.hash_prefix }}/revoke"
+      hx-target="#token-{{ token.hash_prefix }}"
+      hx-swap="outerHTML"
+      hx-confirm="Revoke token '{{ token.label }}'? Any agent using it will lose access immediately.">
+      Revoke
+    </button>
+  </td>
+</tr>

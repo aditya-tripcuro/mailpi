@@ -1,0 +1,27 @@
+{% for ent in items %}
+<tr class="entity-row" id="entity-row-{{ ent.id }}">
+  <td class="cell-kind">
+    <span class="kind-chip kind-{{ ent.kind }}">{{ ent.kind }}</span>
+  </td>
+  <td class="cell-name">
+    <a href="/ui/entities/{{ ent.canonical_name }}">{{ ent.canonical_name }}</a>
+  </td>
+  <td class="cell-aliases">
+    {% if ent.alias_count %}
+      <span class="alias-count-badge" title="{{ ent.aliases|join(', ') }}">{{ ent.alias_count }} {{ 'alias' if ent.alias_count == 1 else 'aliases' }}</span>
+    {% else %}
+      <span class="muted small">&mdash;</span>
+    {% endif %}
+  </td>
+  <td class="cell-mentions">
+    {% if ent.mention_count %}
+      <span class="mention-count">{{ ent.mention_count }}</span>
+    {% else %}
+      <span class="muted small">0</span>
+    {% endif %}
+  </td>
+  <td class="cell-updated muted small" title="{{ ent.updated_at }}">{{ ent.updated_rel }}</td>
+</tr>
+{% else %}
+<tr id="entities-empty"><td colspan="5" class="muted">No entities yet. Use the "+ New entity" button to create one.</td></tr>
+{% endfor %}

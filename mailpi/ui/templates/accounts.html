@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% block title %}Accounts — Mailpi{% endblock %}
+{% block content %}
+<section class="page accounts-page">
+  <header class="page-header">
+    <h1>Accounts</h1>
+    <p class="subtitle">Mail accounts synced via mbsync + himalaya.</p>
+  </header>
+
+  <div id="account-form-slot"></div>
+
+  <div class="actions-row">
+    <button
+      type="button"
+      class="btn-primary"
+      hx-get="/ui/accounts/new"
+      hx-target="#account-form-slot"
+      hx-swap="innerHTML">
+      + Add account
+    </button>
+    <button
+      type="button"
+      class="btn-secondary"
+      hx-get="/ui/accounts/new-alias"
+      hx-target="#account-form-slot"
+      hx-swap="innerHTML">
+      + Add alias
+    </button>
+  </div>
+
+  <table class="accounts-table" id="accounts-table">
+    <thead>
+      <tr>
+        <th>Nickname</th>
+        <th>Email</th>
+        <th>Default</th>
+        <th>Status</th>
+        <th class="actions-col">Actions</th>
+      </tr>
+    </thead>
+    <tbody id="accounts-tbody">
+      {% for account in accounts %}
+        {% include "_account_row.html" %}
+      {% else %}
+        <tr id="accounts-empty"><td colspan="5" class="muted">No accounts yet. Click "+ Add account" to get started.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<script src="/static/htmx.min.js"></script>
+<script>
+  // Close the form slot when an account is successfully saved.
+  document.body.addEventListener('account-saved', function () {
+    var slot = document.getElementById('account-form-slot');
+    if (slot) slot.innerHTML = '';
+    var empty = document.getElementById('accounts-empty');
+    if (empty) empty.remove();
+  });
+</script>
+{% endblock %}

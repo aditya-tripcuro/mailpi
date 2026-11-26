@@ -1,0 +1,207 @@
+{% set is_alias = account._alias_mode or (account.alias_of is not none and account.alias_of != "") %}
+{% set parent_list = parents or [] %}
+<div class="account-form-card" id="account-form-card" data-mode="{{ mode }}" data-is-alias="{{ '1' if is_alias else '0' }}">
+  <header class="form-header">
+    <h2>
+      {% if mode == "edit" %}
+        Edit {{ "alias" if is_alias else "account" }} &mdash; {{ account.name }}
+      {% else %}
+        {{ "Add alias" if is_alias else "Add account" }}
+      {% endif %}
+    </h2>
+    <button type="button" class="btn-icon" title="Close"
+            onclick="document.getElementById('account-form-slot').innerHTML='';">&#10005;</button>
+  </header>
+
+  {% if error %}
+    <p class="error" role="alert">{{ error }}</p>
+  {% endif %}
+
+  <form class="account-form"
+        hx-{{ method }}="{{ post_url }}"
+        hx-target="{% if mode == 'edit' %}#account-row-{{ account.name }}{% else %}#accounts-tbody{% endif %}"
+        hx-swap="{% if mode == 'edit' %}outerHTML{% else %}beforeend{% endif %}">
+
+    {% if mode != "edit" %}
+      <label class="checkbox alias-toggle">
+        <input type="checkbox" id="alias-mode-checkbox" name="_alias_mode_ui" value="1"
+               {% if is_alias %}checked{% endif %}>
+        <span>This is a Send-mail-as alias for an existing mailbox</span>
+      </label>
+    {% else %}
+      {% if is_alias %}
+        <p class="muted small">Editing alias under <strong>{{ account.alias_of }}</strong>.</p>
+      {% endif %}
+    {% endif %}
+
+    {% if mode != "edit" or not is_alias %}
+      <div class="presets imap-only">
+        <span class="presets-label">Provider:</span>
+        <button type="button" class="preset-btn"
+                data-imap-host="imap.gmail.com" data-imap-port="993"
+                data-smtp-host="smtp.gmail.com" data-smtp-port="465">Gmail</button>
+        <button type="button" class="preset-btn"
+                data-imap-host="outlook.office365.com" data-imap-port="993"
+                data-smtp-host="smtp.office365.com" data-smtp-port="587">Outlook / M365</button>
+        <button type="button" class="preset-btn"
+                data-imap-host="imap.zoho.com" data-imap-port="993"
+                data-smtp-host="smtp.zoho.com" data-smtp-port="465">Zoho</button>
+        <button type="button" class="preset-btn"
+                data-imap-host="imap.fastmail.com" data-imap-port="993"
+                data-smtp-host="smtp.fastmail.com" data-smtp-port="465">Fastmail</button>
+        <button type="button" class="preset-btn"
+                data-imap-host="" data-imap-port=""
+                data-smtp-host="" data-smtp-port="">Custom</button>
+      </div>
+    {% endif %}
+
+    <div class="form-grid">
+      <label>
+        <span>Nickname</span>
+        <input type="text" name="name" value="{{ account.name }}"
+               pattern="[a-z0-9-]+" required
+               {% if mode == "edit" %}readonly{% endif %}
+               placeholder="lowercase, e.g. work-jane">
+      </label>
+      <label>
+        <span>Email</span>
+        <input type="email" name="email" value="{{ account.email }}" required>
+      </label>
+      <label>
+        <span>Display name</span>
+        <input type="text" name="display_name" value="{{ account.display_name }}"
+               placeholder="What recipients see, e.g. 'Jane from Example Co'">
+      </label>
+      <label class="alias-only" style="{% if not is_alias %}display:none{% endif %}">
+        <span>Parent mailbox</span>
+        <select name="alias_of" id="alias-parent-select">
+          <option value="">— select parent —</option>
+          {% for p in parent_list %}
+            <option value="{{ p.name }}"
+                    data-smtp-host="{{ p.smtp_host }}"
+                    data-smtp-port="{{ p.smtp_port }}"
+                    {% if account.alias_of == p.name %}selected{% endif %}>{{ p.name }} ({{ p.email }})</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>
+        <span>
+          {% if mode == "edit" %}
+            New password (leave blank to keep current)
+          {% else %}
+            <span class="alias-only-text" style="{% if not is_alias %}display:none{% endif %}">SMTP password (optional override)</span>
+            <span class="real-only-text" style="{% if is_alias %}display:none{% endif %}">App password</span>
+          {% endif %}
+        </span>
+        <input type="password" name="password"
+               autocomplete="new-password"
+               id="account-password"
+               {% if mode != "edit" and not is_alias %}required{% endif %}
+               placeholder="{% if mode == 'edit' %}(unchanged){% elif is_alias %}leave blank to reuse parent's SMTP password{% else %}Gmail App Password / IMAP password{% endif %}">
+      </label>
+      <label class="real-only" style="{% if is_alias %}display:none{% endif %}">
+        <span>IMAP host</span>
+        <input type="text" name="imap_host" value="{{ account.imap_host or '' }}"
+               id="account-imap-host"
+               {% if not is_alias %}required{% endif %}>
+      </label>
+      <label class="real-only" style="{% if is_alias %}display:none{% endif %}">
+        <span>IMAP port</span>
+        <input type="number" name="imap_port" value="{{ account.imap_port or 993 }}"
+               id="account-imap-port"
+               min="1" max="65535"
+               {% if not is_alias %}required{% endif %}>
+      </label>
+      <label>
+        <span>SMTP host</span>
+        <input type="text" name="smtp_host" value="{{ account.smtp_host }}"
+               id="account-smtp-host"
+               {% if not is_alias %}required{% endif %}>
+      </label>
+      <label>
+        <span>SMTP port</span>
+        <input type="number" name="smtp_port" value="{{ account.smtp_port }}"
+               id="account-smtp-port"
+               min="1" max="65535"
+               {% if not is_alias %}required{% endif %}>
+      </label>
+      <label class="checkbox real-only" style="{% if is_alias %}display:none{% endif %}">
+        <input type="checkbox" name="is_default" value="1"
+               {% if account.is_default %}checked{% endif %}>
+        <span>Default account</span>
+      </label>
+    </div>
+
+    <div class="form-actions">
+      <button type="submit" class="btn-primary">
+        {% if mode == "edit" %}Save changes{% else %}{{ "Add alias" if is_alias else "Add account" }}{% endif %}
+      </button>
+      <button type="button" class="btn-secondary"
+              onclick="document.getElementById('account-form-slot').innerHTML='';">Cancel</button>
+    </div>
+  </form>
+
+  <script>
+    (function () {
+      var card = document.getElementById('account-form-card');
+      if (!card) return;
+      var fields = {
+        imap_host: card.querySelector('[name="imap_host"]'),
+        imap_port: card.querySelector('[name="imap_port"]'),
+        smtp_host: card.querySelector('[name="smtp_host"]'),
+        smtp_port: card.querySelector('[name="smtp_port"]'),
+      };
+      card.querySelectorAll('.preset-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          if (fields.imap_host) fields.imap_host.value = btn.dataset.imapHost || '';
+          if (fields.imap_port) fields.imap_port.value = btn.dataset.imapPort || '';
+          if (fields.smtp_host) fields.smtp_host.value = btn.dataset.smtpHost || '';
+          if (fields.smtp_port) fields.smtp_port.value = btn.dataset.smtpPort || '';
+        });
+      });
+
+      var aliasCheckbox = card.querySelector('#alias-mode-checkbox');
+      var parentSelect = card.querySelector('#alias-parent-select');
+      var aliasOnly = card.querySelectorAll('.alias-only, .alias-only-text');
+      var realOnly = card.querySelectorAll('.real-only, .real-only-text, .imap-only');
+      var pw = card.querySelector('#account-password');
+      var imapHost = card.querySelector('#account-imap-host');
+      var imapPort = card.querySelector('#account-imap-port');
+      var smtpHost = card.querySelector('#account-smtp-host');
+      var smtpPort = card.querySelector('#account-smtp-port');
+
+      function setRequired(el, req) {
+        if (!el) return;
+        if (req) el.setAttribute('required', 'required');
+        else el.removeAttribute('required');
+      }
+
+      function applyAliasMode(on) {
+        aliasOnly.forEach(function (el) { el.style.display = on ? '' : 'none'; });
+        realOnly.forEach(function (el) { el.style.display = on ? 'none' : ''; });
+        setRequired(imapHost, !on);
+        setRequired(imapPort, !on);
+        setRequired(smtpHost, !on);
+        setRequired(smtpPort, !on);
+        setRequired(pw, !on && card.dataset.mode !== 'edit');
+        if (parentSelect) parentSelect.disabled = !on;
+      }
+
+      if (aliasCheckbox) {
+        aliasCheckbox.addEventListener('change', function () {
+          applyAliasMode(aliasCheckbox.checked);
+        });
+        applyAliasMode(aliasCheckbox.checked);
+      }
+
+      if (parentSelect) {
+        parentSelect.addEventListener('change', function () {
+          var opt = parentSelect.options[parentSelect.selectedIndex];
+          if (!opt) return;
+          if (smtpHost && opt.dataset.smtpHost) smtpHost.value = opt.dataset.smtpHost;
+          if (smtpPort && opt.dataset.smtpPort) smtpPort.value = opt.dataset.smtpPort;
+        });
+      }
+    })();
+  </script>
+</div>

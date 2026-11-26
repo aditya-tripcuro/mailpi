@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block title %}Blocked image senders — Mailpi{% endblock %}
+{% block content %}
+<section class="page senders-page">
+  <header class="page-header">
+    <h1>Blocked image senders</h1>
+    <p class="subtitle">Images load by default. These addresses have been opted out — their messages render without remote images.</p>
+    <p class="muted small"><a href="/ui/settings">← Settings</a></p>
+  </header>
+
+  <section class="settings-card">
+    {% if blocked %}
+    <table class="accounts-table">
+      <thead>
+        <tr>
+          <th>Address</th>
+          <th>Blocked since</th>
+          <th class="actions-col">Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in blocked %}
+        <tr data-blocked-row="{{ row.sender_addr|e }}">
+          <td><code>{{ row.sender_addr }}</code></td>
+          <td class="muted small">{{ row.blocked_since }}</td>
+          <td class="actions-col">
+            <button type="button" class="btn-link"
+                    hx-post="/ui/senders/unblock"
+                    hx-vals='{"addr": "{{ row.sender_addr|e }}"}'
+                    hx-on:htmx:after-request="this.closest('tr').remove(); if(!document.querySelector('[data-blocked-row]')){document.querySelector('.senders-page table').replaceWith(document.querySelector('#senders-empty').content.cloneNode(true));}">
+              Remove
+            </button>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <template id="senders-empty"><p class="muted">No blocked senders.</p></template>
+    {% else %}
+    <p class="muted">No blocked senders. Hit "Always hide from sender" on any message to add one.</p>
+    {% endif %}
+  </section>
+</section>
+{% endblock %}

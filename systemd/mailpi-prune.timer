@@ -1,0 +1,11 @@
+[Unit]
+Description=Run mailpi-prune daily
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=15min
+Unit=mailpi-prune.service
+
+[Install]
+WantedBy=timers.target

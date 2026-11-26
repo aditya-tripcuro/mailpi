@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""Daily local-only maildir prune.
+
+Walks ~/Mail/<account>/<folder>/{cur,new}/ and unlinks every file whose
+parsed `Date:` header (or fallback mtime) is older than MAILPI_PRUNE_DAYS
+(default 730 — a 24-month retention window). Gmail is NEVER touched — mbsync
+channels are configured (plan §1) with `Sync Pull New Upgrade Flags Push`
+(no `Delete`) so these local deletions do not propagate upstream.
+
+Retention exemption — bank credit-card statements:
+    Messages that (a) come from a bank / card issuer and (b) mention a credit
+    card statement are financial records worth keeping indefinitely, so they
+    are preserved regardless of age. The match is deliberately loose (not a
+    rigid subject pattern): any bank-like sender plus a "credit card
+    statement" mention anywhere in the subject or body qualifies. Disable the
+    carve-out with MAILPI_PRESERVE_STATEMENTS=0.
+
+Usage:
+    mailpi-prune              # actually delete
+    mailpi-prune --dry-run    # print what would be deleted
+    mailpi-prune --json       # machine-readable summary (implies a real run)
+
+Logs to stdout (journalctl captures it under the service unit).
+"""
+import email
+import email.message
+import email.policy
+import email.utils
+import json
+import os
+import sqlite3
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+MAILDIR_ROOT = Path.home() / "Mail"
+DEFAULT_DAYS = 730  # 24 months
+# Honor MAILPI_DATA_DIR like the rest of the app (db.py reads the same env).
+_DATA_DIR = os.environ.get("MAILPI_DATA_DIR") or str(
+    Path.home() / ".local" / "share" / "mailpi"
+)
+DB_PATH = Path(_DATA_DIR) / "app.db"
+
+# --- Bank credit-card-statement preservation --------------------------------
+# Substrings matched (case-insensitively) against the full From header — both
+# the address and the display name. "bank" alone covers axisbank.com,
+# hdfcbank.com, icicibank.com, yesbank.in and the RBI ".bank.in" domain (e.g.
+# cc.statements@axis.bank.in); the rest are issuers whose domains omit "bank".
+BANK_SENDER_SIGNALS = (
+    "bank",
+    "sbicard",
+    "amex",
+    "americanexpress",
+    "onecard",
+    "indusind",
+    "kotak",
+    "citi",
+    "hsbc",
+    "standardchartered",
+    "rbl",
+    "idfcfirst",
+    "aubank",
+    "federal",
+)
+
+# A message "mentions a credit card statement" if it contains the exact phrase
+# or, more loosely, both "credit card" and "statement" somewhere in the text.
+_STATEMENT_PHRASE = "credit card statement"
+_STATEMENT_PAIR = ("credit card", "statement")
+
+# How much body text to scan for the statement mention (chars). Bank senders
+# are rare, so this cost is only paid on the handful of messages that pass the
+# sender gate.
+_BODY_SCAN_LIMIT = 50_000
+
+
+def _record_run(*, started_at: str, files_removed: int, bytes_removed: int, dry_run: bool) -> None:
+    """Append a row to prune_runs. Standalone connect — keeps the script
+    independent of the mailpi package import."""
+    if not DB_PATH.exists():
+        return
+    finished_at = datetime.now(timezone.utc).isoformat()
+    try:
+        conn = sqlite3.connect(str(DB_PATH), timeout=5.0, isolation_level=None)
+        try:
+            conn.execute(
+                "INSERT INTO prune_runs(started_at, finished_at, files_removed, "
+                "bytes_removed, dry_run) VALUES(?,?,?,?,?)",
+                (started_at, finished_at, int(files_removed),
+                 int(bytes_removed), 1 if dry_run else 0),
+            )
+        finally:
+            conn.close()
+    except sqlite3.Error as e:
+        # Don't fail the prune just because logging failed.
+        print(f"[prune] record_run failed: {e}", file=sys.stderr)
+
+
+def _load_message(path: Path) -> email.message.Message | None:
+    """Parse a maildir file into a Message, or None if it can't be read."""
+    try:
+        with path.open("rb") as f:
+            return email.message_from_binary_file(f, policy=email.policy.default)
+    except Exception:
+        return None
+
+
+def _msg_date(msg: email.message.Message | None, path: Path) -> datetime | None:
+    """Return tz-aware UTC datetime from the message's Date: header, or None.
+
+    Falls back to file mtime if the header is missing/unparseable. Always
+    returns tz-aware datetimes (mtime fallback is set to UTC)."""
+    if msg is not None:
+        try:
+            raw = msg.get("Date")
+            if raw:
+                dt = email.utils.parsedate_to_datetime(raw)
+                if dt is not None:
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    return dt.astimezone(timezone.utc)
+        except Exception:
+            pass
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+    except OSError:
+        return None
+
+
+def _header(msg: email.message.Message, name: str) -> str:
+    """Header value as a string, tolerant of malformed headers.
+
+    policy.default parses headers lazily on access and raises (e.g. ValueError
+    "address parts cannot contain CR or LF") on a mangled From:. One bad
+    message must not abort the whole prune run, so fall back to the raw,
+    unparsed header text."""
+    try:
+        return str(msg.get(name) or "")
+    except Exception:
+        for key, value in msg.raw_items():
+            if key.lower() == name.lower():
+                return str(value)
+        return ""
+
+
+def _from_a_bank(msg: email.message.Message) -> bool:
+    """True if the From header looks like a bank / card issuer."""
+    sender = _header(msg, "From").lower()
+    return any(sig in sender for sig in BANK_SENDER_SIGNALS)
+
+
+def _body_text(msg: email.message.Message) -> str:
+    """Best-effort lowercased text of the message body (plain + html parts),
+    truncated to _BODY_SCAN_LIMIT chars."""
+    chunks: list[str] = []
+    total = 0
+    try:
+        parts = msg.walk() if msg.is_multipart() else [msg]
+    except Exception:
+        parts = [msg]
+    for part in parts:
+        try:
+            ctype = part.get_content_type()
+        except Exception:
+            continue
+        if ctype not in ("text/plain", "text/html"):
+            continue
+        try:
+            content = part.get_content()
+        except Exception:
+            try:
+                payload = part.get_payload(decode=True)
+                content = payload.decode("utf-8", "replace") if payload else ""
+            except Exception:
+                content = ""
+        if not content:
+            continue
+        chunks.append(content)
+        total += len(content)
+        if total >= _BODY_SCAN_LIMIT:
+            break
+    return "".join(chunks)[:_BODY_SCAN_LIMIT].lower()
+
+
+def _mentions_statement(text: str) -> bool:
+    """True if the text refers to a credit card statement (loose match)."""
+    if _STATEMENT_PHRASE in text:
+        return True
+    return all(token in text for token in _STATEMENT_PAIR)
+
+
+def _is_preserved_statement(msg: email.message.Message | None) -> bool:
+    """A bank-issued credit-card statement — exempt from age-based pruning.
+
+    Sender must look like a bank AND the subject or body must mention a credit
+    card statement. Sender is the cheap gate: body is only scanned when it
+    passes, so the vast majority of mail short-circuits on the From header."""
+    if msg is None:
+        return False
+    if not _from_a_bank(msg):
+        return False
+    subject = _header(msg, "Subject").lower()
+    if _mentions_statement(subject):
+        return True
+    return _mentions_statement(_body_text(msg))
+
+
+def _iter_maildir_files(root: Path):
+    """Yield every regular file under root/<acct>/<folder>/{cur,new}/.
+
+    Skips tmp/ (mbsync staging) and any non-regular files. The folder layer
+    is whatever mbsync laid out — we don't try to interpret folder names."""
+    if not root.exists():
+        return
+    for acct_dir in sorted(root.iterdir()):
+        if not acct_dir.is_dir():
+            continue
+        for folder_dir in acct_dir.rglob("*"):
+            if not folder_dir.is_dir():
+                continue
+            name = folder_dir.name
+            if name not in ("cur", "new"):
+                continue
+            # Skip if we're somehow inside a tmp/ subtree.
+            # Only look below the account dir — an ancestor named "tmp"
+            # (e.g. a MAILDIR_ROOT under /tmp) must not hide everything.
+            if "tmp" in folder_dir.relative_to(acct_dir).parts:
+                continue
+            for f in folder_dir.iterdir():
+                if f.is_file():
+                    yield acct_dir.name, f
+
+
+def main(argv: list[str]) -> int:
+    # --json only changes the output format; it never implies a real run.
+    dry_run = "--dry-run" in argv or "-n" in argv
+    as_json = "--json" in argv
+    days = int(os.environ.get("MAILPI_PRUNE_DAYS", DEFAULT_DAYS))
+    preserve_statements = os.environ.get("MAILPI_PRESERVE_STATEMENTS", "1") != "0"
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+
+    started_iso = datetime.now(timezone.utc).isoformat()
+    started = time.monotonic()
+    per_account: dict[str, list[int]] = {}  # account -> [count, bytes]
+    grand_count = 0
+    grand_bytes = 0
+    preserved_count = 0
+
+    for account, path in _iter_maildir_files(MAILDIR_ROOT):
+        msg = _load_message(path)
+        dt = _msg_date(msg, path)
+        if dt is None or dt >= cutoff:
+            continue
+        # Old enough to prune — unless it's a bank credit-card statement.
+        if preserve_statements:
+            try:
+                preserved = _is_preserved_statement(msg)
+            except Exception as e:
+                # Can't classify it — keep it (fail safe) rather than delete
+                # a possible statement or abort the whole run.
+                print(f"[prune] kept unclassifiable {path}: {type(e).__name__}: {e}",
+                      file=sys.stderr)
+                preserved = True
+            if preserved:
+                preserved_count += 1
+                continue
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = 0
+        if not dry_run:
+            try:
+                path.unlink()
+            except OSError as e:
+                print(f"[prune] failed to unlink {path}: {e}", file=sys.stderr)
+                continue
+        bucket = per_account.setdefault(account, [0, 0])
+        bucket[0] += 1
+        bucket[1] += size
+        grand_count += 1
+        grand_bytes += size
+
+    elapsed = time.monotonic() - started
+    prefix = "[prune][dry-run] " if dry_run else "[prune] "
+    preserved_note = (
+        f" (preserved {preserved_count} bank statement(s))" if preserved_count else ""
+    )
+    if as_json:
+        print(json.dumps({
+            "dry_run": dry_run,
+            "retention_days": days,
+            "files_removed": grand_count,
+            "bytes_removed": grand_bytes,
+            "preserved_statements": preserved_count,
+            "elapsed_s": round(elapsed, 1),
+            "per_account": {
+                a: {"files": n, "bytes": b} for a, (n, b) in per_account.items()
+            },
+        }))
+        if not dry_run:
+            _record_run(started_at=started_iso, files_removed=grand_count,
+                        bytes_removed=grand_bytes, dry_run=False)
+        return 0
+    if not per_account:
+        print(
+            f"{prefix}nothing older than {days}d in {MAILDIR_ROOT}"
+            f"{preserved_note} ({elapsed:.1f}s)"
+        )
+        if not dry_run:
+            _record_run(started_at=started_iso, files_removed=0, bytes_removed=0, dry_run=False)
+        return 0
+
+    for account in sorted(per_account):
+        n, b = per_account[account]
+        print(f"{prefix}{account}: {n} files, {b/1024/1024:.1f} MiB")
+    print(
+        f"{prefix}total: {grand_count} files, {grand_bytes/1024/1024:.1f} MiB "
+        f"older than {days}d{preserved_note} ({elapsed:.1f}s)"
+    )
+    if not dry_run:
+        _record_run(
+            started_at=started_iso,
+            files_removed=grand_count,
+            bytes_removed=grand_bytes,
+            dry_run=False,
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

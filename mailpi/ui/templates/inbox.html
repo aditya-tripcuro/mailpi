@@ -1,0 +1,474 @@
+{% extends "base.html" %}
+{% block title %}Inbox — Mailpi{% endblock %}
+{% block content %}
+<section class="inbox-shell">
+  <aside class="pane pane-left" aria-label="Accounts">
+    <div id="account-tree-wrap">
+      {% include "_account_tree.html" %}
+    </div>
+  </aside>
+
+  <section class="pane pane-mid" aria-label="Envelopes"
+           data-account="{{ selected_account or '' }}"
+           data-folder="{{ selected_folder or 'INBOX' }}"
+           data-trash-folder="{{ trash_folder or '' }}"
+           data-is-trash="{{ '1' if is_trash_folder else '0' }}">
+    <header class="env-header">
+      <div class="env-meta muted small">
+        {% if selected_account %}{{ selected_account }} / {{ selected_folder or 'INBOX' }}{% else %}No account selected{% endif %}
+      </div>
+      <div class="env-header-tools">
+        {% if selected_account %}
+        <label class="muted small jump-to-date" title="Show messages before this date">
+          Older than:
+          <input type="date"
+                 class="jump-to-date-input"
+                 data-account="{{ selected_account }}"
+                 data-folder="{{ selected_folder or 'INBOX' }}">
+        </label>
+        {% endif %}
+        {% if threading_available %}
+        <button type="button"
+                id="threaded-toggle"
+                class="btn-secondary"
+                onclick="mailpiToggleThreaded()"
+                title="Group Gmail messages into threads">
+          <span class="threaded-toggle-label">Threaded</span>
+        </button>
+        {% endif %}
+        {% if is_trash_folder and selected_account %}
+        <button type="button"
+                id="empty-trash-btn"
+                class="btn-secondary btn-danger-outline"
+                data-empty-trash
+                title="Permanently delete every message in {{ selected_folder }}">
+          Empty Trash
+        </button>
+        {% endif %}
+      </div>
+      <div class="bulk-toolbar" id="bulk-toolbar" hidden>
+        <span class="bulk-count" id="bulk-count">0 selected</span>
+        <button type="button" class="btn-secondary" data-bulk-action="archive">Archive</button>
+        <button type="button" class="btn-secondary btn-danger-outline" data-bulk-action="trash">Delete</button>
+        <button type="button" class="btn-secondary" data-bulk-action="spam">Mark spam</button>
+        <button type="button" class="btn-secondary" data-bulk-action="read">Mark read</button>
+        <button type="button" class="btn-secondary" data-bulk-action="move">Move</button>
+        <button type="button" class="btn-link" onclick="mailpiClearSelection()">Cancel</button>
+        <div class="move-picker-host" id="bulk-move-picker-host" hidden></div>
+      </div>
+    </header>
+    {% if inbox_error %}
+    <div class="inbox-banner" role="alert">{{ inbox_error }}</div>
+    {% endif %}
+    <ul id="envelope-list" class="envelope-list">
+      {% if selected_account %}
+        {% include "_envelope_list.html" %}
+      {% else %}
+        <li class="env-empty muted">Pick an account on the left.</li>
+      {% endif %}
+    </ul>
+  </section>
+
+  <section class="pane pane-right" aria-label="Message preview">
+    <div class="pane-right-back">
+      <button type="button" class="btn-link" onclick="document.body.classList.remove('show-right')">← Back</button>
+    </div>
+    <div id="message-preview" class="message-preview">
+      <div class="preview-empty muted">Select a message.</div>
+    </div>
+  </section>
+</section>
+
+{% include "compose.html" %}
+
+<script>
+  // Auto-open a specific message if ?open=<message_id> is in the URL — used
+  // by the /ui/entities/{name} envelope rows so a click goes straight to the
+  // preview instead of just landing on the inbox.
+  (function () {
+    try {
+      var qs = new URLSearchParams(window.location.search);
+      var openId = qs.get('open');
+      if (!openId) return;
+      var account = qs.get('account') || '';
+      var folder = qs.get('folder') || 'INBOX';
+      function applyOpen() {
+        // Prefer clicking the row so HTMX state stays consistent.
+        var row = document.querySelector('.env-row[data-message-id="' + CSS.escape(openId) + '"]');
+        if (row) {
+          row.click();
+          document.body.classList.add('show-right');
+          return;
+        }
+        // Row not on the visible page — fetch the preview directly.
+        var url = '/ui/message/' + encodeURIComponent(openId) + '/preview'
+                  + '?account=' + encodeURIComponent(account)
+                  + '&folder=' + encodeURIComponent(folder);
+        if (window.htmx && window.htmx.ajax) {
+          window.htmx.ajax('GET', url, { target: '#message-preview', swap: 'innerHTML' });
+          document.body.classList.add('show-right');
+        }
+      }
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', applyOpen);
+      } else {
+        applyOpen();
+      }
+    } catch (e) { /* no-op */ }
+  })();
+
+  // Threaded toggle: persists in localStorage; defaults OFF (so the layout
+  // sub-agent's existing flat behavior continues to work). On flip we reload
+  // the inbox page so the server-rendered initial list switches modes; HTMX
+  // pagination loaders pick the new flag up via the data-threaded body attr.
+  (function () {
+    var KEY = 'mailpi-threaded';
+    function read() {
+      try { return localStorage.getItem(KEY) === '1'; } catch (e) { return false; }
+    }
+    function write(v) {
+      try { localStorage.setItem(KEY, v ? '1' : '0'); } catch (e) {}
+    }
+    function apply(on) {
+      document.body.classList.toggle('threaded-on', !!on);
+      var btn = document.getElementById('threaded-toggle');
+      if (btn) btn.classList.toggle('active', !!on);
+    }
+    window.mailpiToggleThreaded = function () {
+      var qs = new URLSearchParams(window.location.search);
+      var nowOn = !read();
+      write(nowOn);
+      if (nowOn) qs.set('threaded', 'true'); else qs.delete('threaded');
+      var url = window.location.pathname + '?' + qs.toString();
+      window.location.href = url;
+    };
+    // On first load: if URL has ?threaded=true, persist; otherwise reflect
+    // localStorage as a body class for CSS hooks. Don't auto-redirect — the
+    // server already rendered with the URL flag.
+    var qs = new URLSearchParams(window.location.search);
+    var urlThreaded = qs.get('threaded') === 'true';
+    if (urlThreaded) write(true);
+    apply(urlThreaded || read());
+  })();
+</script>
+<script>
+  // Selected envelope row + bulk-select state.
+  (function () {
+    function refreshBulk() {
+      var checks = document.querySelectorAll('.env-check:checked');
+      var bar = document.getElementById('bulk-toolbar');
+      var count = document.getElementById('bulk-count');
+      if (!bar || !count) return;
+      if (checks.length > 0) {
+        bar.hidden = false;
+        count.textContent = checks.length + ' selected';
+      } else {
+        bar.hidden = true;
+        count.textContent = '0 selected';
+      }
+    }
+    window.mailpiClearSelection = function () {
+      document.querySelectorAll('.env-check:checked').forEach(function (c) { c.checked = false; });
+      refreshBulk();
+    };
+    document.addEventListener('change', function (ev) {
+      if (ev.target && ev.target.classList && ev.target.classList.contains('env-check')) {
+        refreshBulk();
+      }
+    });
+    document.addEventListener('click', function (ev) {
+      var row = ev.target.closest && ev.target.closest('.env-row');
+      if (!row) return;
+      // Don't mark selected when the click was on the checkbox itself.
+      if (ev.target.classList && ev.target.classList.contains('env-check')) return;
+      document.querySelectorAll('.env-row.selected').forEach(function (r) { r.classList.remove('selected'); });
+      row.classList.add('selected');
+      // On narrow screens, slide the right pane into view.
+      if (window.matchMedia('(max-width: 1100px)').matches) {
+        document.body.classList.add('show-right');
+      }
+    });
+    document.body.addEventListener('htmx:afterSwap', refreshBulk);
+  })();
+</script>
+<script>
+  // Date jump — "show messages older than this date".
+  (function () {
+    document.addEventListener("change", function (ev) {
+      var input = ev.target.closest && ev.target.closest(".jump-to-date-input");
+      if (!input) return;
+      var d = input.value;
+      if (!d) return;
+      var account = input.getAttribute("data-account") || "";
+      var folder = input.getAttribute("data-folder") || "INBOX";
+      if (!account) return;
+      var url = "/ui/inbox?account=" + encodeURIComponent(account)
+        + "&folder=" + encodeURIComponent(folder)
+        + "&q=" + encodeURIComponent("before:" + d);
+      window.location.href = url;
+    });
+  })();
+</script>
+<script>
+  // Per-account "Sync now" button in the left tree.
+  (function () {
+    document.addEventListener("click", function (ev) {
+      var btn = ev.target.closest && ev.target.closest("[data-sync-now]");
+      if (!btn) return;
+      ev.preventDefault();
+      var name = btn.getAttribute("data-sync-now");
+      if (!name) return;
+      btn.disabled = true;
+      btn.textContent = "Syncing…";
+      fetch("/ui/accounts/" + encodeURIComponent(name) + "/sync-now", {
+        method: "POST",
+        credentials: "same-origin",
+      }).then(function (r) {
+        if (!r.ok && r.status !== 202) {
+          btn.textContent = "Sync failed";
+          return;
+        }
+        // Reload after a short delay so the status pill picks up the new state
+        // once mbsync.service has actually started.
+        setTimeout(function () { window.location.reload(); }, 2500);
+      }).catch(function (e) {
+        btn.textContent = "Sync failed";
+        console.error("sync-now error", e);
+      });
+    });
+  })();
+</script>
+<script>
+  // === phase 2.5.6 trash/spam/empty wiring ===
+  // Bearer auth helper: piggy-backs on the compose-session token store from
+  // compose.js if available, otherwise fetches a fresh /ui/compose/token.
+  (function () {
+    var TOKEN_KEY = "mailpi-compose-token";
+    function readToken() {
+      try { return sessionStorage.getItem(TOKEN_KEY) || ""; } catch (e) { return ""; }
+    }
+    function writeToken(t) {
+      try { sessionStorage.setItem(TOKEN_KEY, t); } catch (e) {}
+    }
+    async function ensureToken() {
+      if (window.mailpiCompose && typeof window.mailpiCompose.getToken === "function") {
+        var t = await window.mailpiCompose.getToken();
+        if (t) return t;
+      }
+      var existing = readToken();
+      if (existing) return existing;
+      var resp = await fetch("/ui/compose/token", { credentials: "same-origin" });
+      if (!resp.ok) throw new Error("token-fetch-failed:" + resp.status);
+      var body = (await resp.text()).trim();
+      if (!body) throw new Error("empty-token");
+      writeToken(body);
+      return body;
+    }
+    async function authedFetch(url, opts) {
+      opts = opts || {};
+      opts.credentials = "same-origin";
+      var headers = opts.headers || {};
+      var token = await ensureToken();
+      headers["Authorization"] = "Bearer " + token;
+      if (opts.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
+      opts.headers = headers;
+      return fetch(url, opts);
+    }
+    window.mailpiAuth = window.mailpiAuth || { getToken: ensureToken, fetch: authedFetch };
+
+    function paneCtx() {
+      var pane = document.querySelector(".pane-mid");
+      if (!pane) return null;
+      return {
+        account: pane.getAttribute("data-account") || "",
+        folder: pane.getAttribute("data-folder") || "INBOX",
+        trashFolder: pane.getAttribute("data-trash-folder") || "",
+        isTrash: pane.getAttribute("data-is-trash") === "1",
+      };
+    }
+
+    function selectedIds() {
+      var out = [];
+      document.querySelectorAll(".env-check:checked").forEach(function (c) {
+        var v = c.value || "";
+        // Thread checkboxes use "thr:<thrid>" — gather per-row envelope_ids.
+        if (v.indexOf("thr:") === 0) {
+          var row = c.closest(".env-row");
+          var ids = (row && row.getAttribute("data-envelope-ids")) || "";
+          ids.split(",").forEach(function (i) { i = i.trim(); if (i) out.push(i); });
+        } else if (v) {
+          out.push(v);
+        }
+      });
+      return out;
+    }
+
+    async function bulkAction(kind) {
+      var ctx = paneCtx();
+      if (!ctx || !ctx.account) { alert("No account selected."); return; }
+      var ids = selectedIds();
+      if (!ids.length) return;
+      var verbs = {
+        trash: "Move to Trash",
+        spam: "Mark as Spam",
+        archive: "Archive",
+        read: "Mark as read",
+      };
+      var verb = verbs[kind] || kind;
+      if (!confirm(verb + ": " + ids.length + " message" + (ids.length === 1 ? "" : "s") + "?")) return;
+      var url, payload;
+      if (kind === "read") {
+        url = "/api/messages/bulk/flag";
+        payload = { account: ctx.account, folder: ctx.folder, ids: ids, flag: "seen", value: true };
+      } else if (kind === "archive") {
+        url = "/api/messages/bulk/archive";
+        payload = { account: ctx.account, folder: ctx.folder, ids: ids };
+      } else {
+        url = "/api/messages/bulk/" + kind;
+        payload = { account: ctx.account, folder: ctx.folder, ids: ids };
+      }
+      try {
+        var resp = await authedFetch(url, {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        if (!resp.ok) {
+          var detail = "";
+          try { detail = (await resp.json()).detail || ""; } catch (e) {}
+          alert("Bulk " + kind + " failed: " + resp.status + " " + detail);
+          return;
+        }
+        window.mailpiClearSelection && window.mailpiClearSelection();
+        // Re-render middle pane via the existing list endpoint.
+        if (window.htmx) {
+          window.htmx.ajax("GET",
+            "/ui/inbox/envelopes?account=" + encodeURIComponent(ctx.account)
+              + "&folder=" + encodeURIComponent(ctx.folder),
+            { target: "#envelope-list", swap: "innerHTML" });
+        } else {
+          window.location.reload();
+        }
+      } catch (e) {
+        alert("Bulk " + kind + " error: " + e);
+      }
+    }
+
+    async function bulkMove() {
+      var ctx = paneCtx();
+      if (!ctx || !ctx.account) { alert("No account selected."); return; }
+      var ids = selectedIds();
+      if (!ids.length) return;
+      var host = document.getElementById("bulk-move-picker-host");
+      if (!host) return;
+      var url = "/ui/inbox/move-picker?account=" + encodeURIComponent(ctx.account)
+        + "&exclude=" + encodeURIComponent(ctx.folder);
+      try {
+        var r = await fetch(url, { credentials: "same-origin" });
+        if (!r.ok) { alert("Move picker failed: " + r.status); return; }
+        host.innerHTML = await r.text();
+        host.hidden = false;
+      } catch (e) {
+        alert("Move picker error: " + e);
+      }
+    }
+
+    async function runBulkMove(targetFolder) {
+      var ctx = paneCtx();
+      if (!ctx || !ctx.account || !targetFolder) return;
+      var ids = selectedIds();
+      if (!ids.length) return;
+      try {
+        var resp = await authedFetch("/api/messages/bulk/move", {
+          method: "POST",
+          body: JSON.stringify({
+            account: ctx.account, folder_from: ctx.folder, folder_to: targetFolder, ids: ids,
+          }),
+        });
+        if (!resp.ok) {
+          var detail = "";
+          try { detail = (await resp.json()).detail || ""; } catch (e) {}
+          alert("Bulk move failed: " + resp.status + " " + detail);
+          return;
+        }
+        window.mailpiClearSelection && window.mailpiClearSelection();
+        var host = document.getElementById("bulk-move-picker-host");
+        if (host) { host.innerHTML = ""; host.hidden = true; }
+        if (window.htmx) {
+          window.htmx.ajax("GET",
+            "/ui/inbox/envelopes?account=" + encodeURIComponent(ctx.account)
+              + "&folder=" + encodeURIComponent(ctx.folder),
+            { target: "#envelope-list", swap: "innerHTML" });
+        }
+      } catch (e) {
+        alert("Bulk move error: " + e);
+      }
+    }
+
+    document.addEventListener("click", function (ev) {
+      // Move-picker buttons (added dynamically).
+      var go = ev.target.closest && ev.target.closest(".move-picker-go");
+      if (go) {
+        ev.preventDefault();
+        var sel = go.parentElement && go.parentElement.querySelector(".move-picker-select");
+        if (sel && sel.value) runBulkMove(sel.value);
+        return;
+      }
+      var cancel = ev.target.closest && ev.target.closest(".move-picker-cancel");
+      if (cancel) {
+        ev.preventDefault();
+        var host = document.getElementById("bulk-move-picker-host");
+        if (host) { host.innerHTML = ""; host.hidden = true; }
+        return;
+      }
+      var btn = ev.target.closest && ev.target.closest("[data-bulk-action]");
+      if (btn) {
+        var kind = btn.getAttribute("data-bulk-action");
+        if (kind === "trash" || kind === "spam" || kind === "archive" || kind === "read") {
+          ev.preventDefault();
+          bulkAction(kind);
+        } else if (kind === "move") {
+          ev.preventDefault();
+          bulkMove();
+        }
+        return;
+      }
+      var empty = ev.target.closest && ev.target.closest("[data-empty-trash]");
+      if (empty) {
+        ev.preventDefault();
+        emptyTrash();
+      }
+    });
+
+    async function emptyTrash() {
+      var ctx = paneCtx();
+      if (!ctx || !ctx.account) return;
+      var folder = ctx.folder;
+      // Count from current rendered list — best effort.
+      var n = document.querySelectorAll(".env-row").length;
+      var msg = "Empty Trash? " + n + " message" + (n === 1 ? "" : "s") + " will be permanently deleted.";
+      if (!confirm(msg)) return;
+      try {
+        var url = "/ui/inbox/empty-trash?account=" + encodeURIComponent(ctx.account)
+          + "&folder=" + encodeURIComponent(folder);
+        var resp = await fetch(url, { method: "POST", credentials: "same-origin" });
+        if (!resp.ok) {
+          var txt = "";
+          try { txt = await resp.text(); } catch (e) {}
+          alert("Empty Trash failed: " + resp.status + " " + txt);
+          return;
+        }
+        if (window.htmx) {
+          window.htmx.ajax("GET",
+            "/ui/inbox/envelopes?account=" + encodeURIComponent(ctx.account)
+              + "&folder=" + encodeURIComponent(folder),
+            { target: "#envelope-list", swap: "innerHTML" });
+        } else {
+          window.location.reload();
+        }
+      } catch (e) {
+        alert("Empty Trash error: " + e);
+      }
+    }
+  })();
+</script>
+{% endblock %}

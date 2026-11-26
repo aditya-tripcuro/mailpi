@@ -1,0 +1,9 @@
+[Unit]
+Description=Mailpi storage maintenance (retention trims, orphan sweep, monthly VACUUM)
+After=mailpi-web.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/mailpi/bin/mailpi-maintenance
+Nice=10
+IOSchedulingClass=idle

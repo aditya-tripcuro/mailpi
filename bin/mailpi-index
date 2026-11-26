@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""mailpi-index — build / refresh the local full-text mail search index.
+
+Walks every account × folder × {cur,new} in ~/Mail, parses each message with
+the stdlib email module (no himalaya subprocess), extracts headers + decoded
+plain-text body, and upserts into the `messages` / `messages_fts` SQLite FTS5
+index that powers `bin/mailpi-search`, the web UI search box, `/api/search`,
+and the MCP `search_messages` tool.
+
+Dedup key is the RFC822 Message-ID (falls back to the maildir filename), so a
+Gmail message that lives in both its label folder and [Gmail]/All Mail is
+indexed once. Idempotent: a re-run re-upserts by key (cheap); `--rebuild` wipes
+first for a clean build.
+
+Usage:
+    mailpi-index                    # full (re)index of all accounts
+    mailpi-index --account work     # scope to one account
+    mailpi-index --rebuild          # drop the index first, then full build
+    mailpi-index --reconcile        # after indexing, drop rows whose .eml is gone
+    mailpi-index --stats            # just print index stats and exit
+
+Runs the incremental worker's shared driver with no watermark (full walk).
+"""
+import argparse
+import os
+import sys
+import time
+from pathlib import Path
+
+# Put the repo root on sys.path so `import mailpi.*` resolves.
+_REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_REPO))
+
+# search.py needs bleach (not stdlib) — re-exec under the project venv if the
+# current interpreter can't import it. The venv python may be a symlink to the
+# system python (uv-style), so an env sentinel (not a path compare) guards the
+# re-exec against an infinite loop.
+try:
+    import bleach  # noqa: F401
+except ModuleNotFoundError:
+    _venv_py = _REPO / ".venv" / "bin" / "python"
+    if _venv_py.exists() and not os.environ.get("_MAILPI_REEXEC"):
+        os.environ["_MAILPI_REEXEC"] = "1"
+        os.execv(str(_venv_py), [str(_venv_py), *sys.argv])
+    raise
+
+
+def _fmt_bytes(n: int) -> str:
+    x = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if x < 1024 or unit == "TB":
+            return f"{x:.1f}{unit}"
+        x /= 1024
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="mailpi-index", description="Build the mail search index.")
+    ap.add_argument("--account", help="Only (re)index this account.")
+    ap.add_argument("--rebuild", action="store_true", help="Wipe the index before building.")
+    ap.add_argument("--reconcile", action="store_true", help="Drop rows whose .eml no longer exists.")
+    ap.add_argument("--stats", action="store_true", help="Print index stats and exit.")
+    ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+    args = ap.parse_args()
+
+    import json as _json
+
+    from mailpi import db, search
+
+    db.migrate()
+    if not db.search_index_available():
+        err = {"error": "fts5_unavailable", "message": "FTS5 not in this sqlite build"}
+        if args.json:
+            print(_json.dumps(err))
+        else:
+            sys.stderr.write("error: FTS5 not available in this sqlite build — search disabled.\n")
+        return 3
+
+    if args.stats:
+        s = db.index_stats()
+        if args.json:
+            print(_json.dumps(s))
+            return 0
+        print(f"indexed messages : {s['rows']:,}")
+        print(f"body text        : {s['body_chars']:,} chars")
+        print(f"raw msg bytes    : {_fmt_bytes(s['raw_bytes'])}")
+        for acct, n in s["by_account"].items():
+            print(f"  {acct:<20} {n:,}")
+        return 0
+
+    started = time.time()
+    last = [started]
+
+    def progress(indexed, path):
+        if args.json:
+            return  # keep stdout clean for the JSON document
+        now = time.time()
+        if now - last[0] >= 0.5:
+            rate = indexed / max(now - started, 1e-6)
+            sys.stderr.write(f"\r  indexed {indexed:,} ({rate:,.0f}/s) …")
+            sys.stderr.flush()
+            last[0] = now
+
+    result = search.backfill(
+        account=args.account,
+        rebuild=args.rebuild,
+        reconcile=args.reconcile,
+        progress=progress,
+    )
+    if not args.json:
+        sys.stderr.write("\r" + " " * 60 + "\r")
+    elapsed = time.time() - started
+    s = result["stats"]
+    if args.json:
+        print(_json.dumps({
+            "indexed": result["indexed"],
+            "folders": result["folders"],
+            "elapsed_s": round(elapsed, 1),
+            "reconciled_removed": result.get("reconciled_removed", 0),
+            "stats": s,
+        }))
+        return 0
+    print(f"indexed {result['indexed']:,} messages across {result['folders']} folders "
+          f"in {elapsed:.1f}s")
+    if args.reconcile:
+        print(f"reconciled: removed {result.get('reconciled_removed', 0):,} stale rows")
+    print(f"index now holds {s['rows']:,} messages "
+          f"({s['body_chars']:,} body chars) across {len(s['by_account'])} accounts")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

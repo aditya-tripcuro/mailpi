@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""mailpi-storage — where all the bytes live (upgrade 6).
+
+Per-account Maildir sizes, per-table app.db breakdown (dbstat), WAL size,
+cache stats, disk free, and how much a VACUUM would reclaim. The same data
+backs the dashboard storage card and /api/health.
+
+Usage:
+    mailpi-storage            # human-readable (uses cached per-account du)
+    mailpi-storage --refresh  # recompute per-account du now (slow, ~minutes on a big Maildir)
+    mailpi-storage --json     # machine-readable
+"""
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+_REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_REPO))
+
+# Probe a venv-only dependency BEFORE importing mailpi (storage_report lazily
+# pulls httpx via llm_provider; a bare system python would fail at runtime).
+try:
+    import fastapi  # noqa: F401
+    from mailpi import maintenance
+except ModuleNotFoundError:
+    _venv_py = _REPO / ".venv" / "bin" / "python"
+    if _venv_py.exists() and not os.environ.get("_MAILPI_REEXEC"):
+        os.environ["_MAILPI_REEXEC"] = "1"
+        os.execv(str(_venv_py), [str(_venv_py), *sys.argv])
+    raise
+
+
+def _human(n: int) -> str:
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if abs(n) < 1024 or unit == "TiB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{n} B"
+        n /= 1024.0
+    return f"{n:.1f} TiB"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="mailpi-storage", description=__doc__)
+    ap.add_argument("--refresh", action="store_true",
+                    help="recompute per-account Maildir du now (slow)")
+    ap.add_argument("--json", action="store_true", help="emit raw JSON")
+    args = ap.parse_args()
+
+    report = maintenance.storage_report(fresh_du=args.refresh)
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0
+
+    print("== Maildirs ==")
+    for a in report["accounts"]:
+        files = f" / {a['files']} files" if a.get("files") else ""
+        print(f"  {a['name']:<28} {_human(a['bytes'])}{files}")
+    print(f"  {'TOTAL':<28} {_human(report['mail_total_bytes'])}")
+
+    d = report["db"]
+    print("== Database ==")
+    print(f"  app.db: {_human(d['bytes'])}  (WAL {_human(d['wal_bytes'])})")
+    print(f"  fragmentation: {d['fragmentation']:.1%} "
+          f"→ VACUUM would reclaim ~{_human(d['vacuum_reclaimable_bytes'])}")
+    if d["tables"]:
+        print("  largest tables:")
+        for name, size in list(d["tables"].items())[:8]:
+            print(f"    {name:<28} {_human(size)}")
+
+    c = report["message_body_cache"]
+    print("== Cache ==")
+    print(f"  message_body_cache: {c.get('rows', '?')} rows, {_human(int(c.get('bytes', 0)))}")
+
+    print("== Disk ==")
+    print(f"  free {_human(report['disk']['free_bytes'])} of {_human(report['disk']['total_bytes'])}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

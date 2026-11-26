@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}Search — Mailpi{% endblock %}
+{% block content %}
+<section class="search-page">
+  <h1 class="search-title">Search all mail</h1>
+  <form class="search-form" action="/ui/search" method="get" role="search">
+    <input type="search"
+           name="q"
+           value="{{ q or '' }}"
+           placeholder="Search everything — try: invoice from:amazon after:2026-05-01"
+           autocomplete="off"
+           aria-label="Search all mail"
+           autofocus
+           hx-get="/ui/search/results"
+           hx-trigger="keyup changed delay:350ms, search"
+           hx-include="closest form"
+           hx-target="#search-results"
+           hx-swap="innerHTML"
+           hx-push-url="false">
+    <select name="account" aria-label="Account"
+            hx-get="/ui/search/results"
+            hx-trigger="change"
+            hx-include="closest form"
+            hx-target="#search-results"
+            hx-swap="innerHTML">
+      <option value="" {% if not selected_account %}selected{% endif %}>All accounts</option>
+      {% for a in (accounts or []) %}
+        {% if not a.alias_of %}
+        <option value="{{ a.name }}" {% if a.name == selected_account %}selected{% endif %}>{{ a.name }}</option>
+        {% endif %}
+      {% endfor %}
+    </select>
+    <noscript><button type="submit" class="btn-secondary">Search</button></noscript>
+  </form>
+  <p class="search-help muted small">
+    Full-text over subject, body, sender and recipients. Filters:
+    <code>from:</code> <code>to:</code> <code>subject:</code> <code>body:</code>
+    <code>account:</code> <code>folder:</code> <code>after:YYYY-MM-DD</code>
+    <code>before:YYYY-MM-DD</code>. Use <code>"quotes"</code> for phrases and a
+    trailing <code>*</code> for prefix match.
+  </p>
+  <div id="search-results">
+    {% if results %}
+      {% include "_search_results.html" %}
+    {% endif %}
+  </div>
+</section>
+{% endblock %}

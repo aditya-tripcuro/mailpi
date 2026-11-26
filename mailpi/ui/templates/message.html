@@ -1,0 +1,481 @@
+{% if standalone %}{% extends "base.html" %}
+{% block title %}{{ message.subject or '(no subject)' }} — Mailpi{% endblock %}
+{% block content %}
+<section class="message-page">
+  <div class="message-page-back">
+    <a href="/ui/inbox?account={{ account }}&folder={{ folder }}">← Back to inbox</a>
+  </div>
+  {{ message_partial|safe }}
+</section>
+{% include "compose.html" %}
+{% endblock %}
+{% else %}
+<div id="right-pane-content">
+<article class="message-view" data-message-id="{{ message.id }}">
+  <header class="msg-headers">
+    <h2 class="msg-subject">{{ message.subject or '(no subject)' }}</h2>
+    <dl class="msg-meta">
+      <dt>From</dt><dd>{{ message.from_display }}</dd>
+      <dt>To</dt><dd>{{ message.to_display }}</dd>
+      {% if message.cc_display %}<dt>Cc</dt><dd>{{ message.cc_display }}</dd>{% endif %}
+      <dt>Date</dt><dd>{{ message.date_display }}</dd>
+    </dl>
+  </header>
+
+  {% set _msg_payload = {
+    "account": account,
+    "id": message.id,
+    "message_id": message.id,
+    "subject": message.subject,
+    "from": message.from_display,
+    "from_addr": from_addr or "",
+    "to": message.to_display,
+    "cc": message.cc_display,
+    "date": message.date_display,
+    "self_email": "",
+    "body": raw_body,
+  } %}
+  <div class="msg-actions"
+       data-message-payload="{{ _msg_payload|tojson|e }}">
+    <button type="button" class="btn-secondary" data-msg-action="reply">Reply</button>
+    <button type="button" class="btn-secondary" data-msg-action="reply-all">Reply all</button>
+    <button type="button" class="btn-secondary" data-msg-action="forward">Forward</button>
+    <button type="button" class="btn-secondary"
+            data-msg-action="flag"
+            data-account="{{ account }}"
+            data-folder="{{ folder }}"
+            data-message-id="{{ message.id }}"
+            title="Toggle the flagged/starred state for this message">Flag</button>
+    <button type="button" class="btn-secondary"
+            data-msg-action="move"
+            data-account="{{ account }}"
+            data-folder="{{ folder }}"
+            data-message-id="{{ message.id }}">Move</button>
+    <button type="button" class="btn-secondary"
+            data-msg-action="spam"
+            data-account="{{ account }}"
+            data-folder="{{ folder }}"
+            data-message-id="{{ message.id }}">Spam</button>
+    <button type="button" class="btn-secondary btn-danger-outline"
+            data-msg-action="trash"
+            data-account="{{ account }}"
+            data-folder="{{ folder }}"
+            data-message-id="{{ message.id }}">Delete</button>
+    <span id="msg-move-picker-host-{{ message.id }}" class="move-picker-host" hidden></span>
+    <span class="msg-actions-spacer"></span>
+    {% set _preview_url = "/ui/message/" ~ message.id ~ "/preview?account=" ~ account ~ "&folder=" ~ folder %}
+    {% if view_mode != "raw" and allow_remote_images %}
+      <button type="button" class="btn-link"
+              hx-get="{{ _preview_url }}&hide_images=1"
+              hx-target="#right-pane-content"
+              hx-swap="outerHTML"
+              title="Hide remote images for this view">Hide images</button>
+      {% if from_addr %}
+      <button type="button" class="btn-link"
+              hx-post="/ui/senders/block"
+              hx-vals='{"addr": "{{ from_addr|e }}"}'
+              hx-on:htmx:after-request="htmx.ajax('GET','{{ _preview_url }}',{target:'#right-pane-content',swap:'outerHTML'})"
+              title="Always hide remote images from {{ from_addr }}">Always hide from sender</button>
+      {% endif %}
+    {% endif %}
+    {% if view_mode == "raw" %}
+      <button type="button" class="btn-link"
+              hx-get="{{ _preview_url }}"
+              hx-target="#right-pane-content"
+              hx-swap="outerHTML">View rendered</button>
+    {% else %}
+      <button type="button" class="btn-link"
+              hx-get="{{ _preview_url }}&view=raw"
+              hx-target="#right-pane-content"
+              hx-swap="outerHTML">View raw</button>
+    {% endif %}
+  </div>
+
+  {% if view_mode != "raw" and is_sender_blocked and from_addr %}
+  <div class="msg-image-notice" role="status">
+    <span class="msg-image-notice-text">
+      Images are hidden because you've blocked <strong>{{ from_addr }}</strong>.
+      {% if blocked_image_count and blocked_image_count > 0 %}
+      ({{ blocked_image_count }} image{% if blocked_image_count != 1 %}s{% endif %} suppressed.)
+      {% endif %}
+    </span>
+    <span class="msg-image-notice-actions">
+      <button type="button" class="btn-secondary btn-small"
+              hx-post="/ui/senders/unblock"
+              hx-vals='{"addr": "{{ from_addr|e }}"}'
+              hx-on:htmx:after-request="htmx.ajax('GET','{{ _preview_url }}',{target:'#right-pane-content',swap:'outerHTML'})">
+        Show images from {{ from_addr }}
+      </button>
+    </span>
+  </div>
+  {% elif view_mode != "raw" and hide_images_once and blocked_image_count and blocked_image_count > 0 %}
+  <div class="msg-image-notice" role="status">
+    <span class="msg-image-notice-text">
+      {{ blocked_image_count }} image{% if blocked_image_count != 1 %}s{% endif %} hidden for this view.
+    </span>
+    <span class="msg-image-notice-actions">
+      <button type="button" class="btn-secondary btn-small"
+              hx-get="{{ _preview_url }}"
+              hx-target="#right-pane-content"
+              hx-swap="outerHTML">Show images</button>
+    </span>
+  </div>
+  {% endif %}
+
+  <div class="msg-body-wrap">
+    {% if view_mode == "raw" %}
+    <pre class="msg-raw">{{ raw_body|e }}</pre>
+    {% else %}
+    <iframe class="msg-iframe"
+            id="msg-frame-{{ message.id }}"
+            sandbox="allow-same-origin"
+            referrerpolicy="no-referrer"
+            srcdoc="{{ srcdoc|e }}"
+            title="Message body"></iframe>
+    {% endif %}
+  </div>
+
+  {% if attachments %}
+  {% set _att_base = "/ui/message/" ~ message.id ~ "/attachments/" %}
+  {% set _att_qs = "?account=" ~ account ~ "&folder=" ~ folder %}
+  <section class="attachments" aria-label="Attachments">
+    <h3 class="attachments-title">{{ attachments|length }} attachment{% if attachments|length != 1 %}s{% endif %}</h3>
+    <ul class="attachments-list">
+      {% for att in attachments %}
+      <li class="attachment-chip" data-attachment-cid="{{ att.cid|e }}"
+          data-attachment-kind="{{ att.kind }}"
+          data-attachment-content-type="{{ att.content_type|e }}"
+          data-attachment-url="{{ _att_base }}{{ att.cid|urlencode }}{{ _att_qs }}">
+        <span class="attachment-icon" aria-hidden="true">{{ att.icon }}</span>
+        <span class="attachment-meta">
+          <span class="attachment-name" title="{{ att.filename|e }}">{{ att.filename }}</span>
+          <span class="attachment-size">{{ att.size_human }}</span>
+        </span>
+        <span class="attachment-actions">
+          {% if att.previewable %}
+          <button type="button" class="btn-link attachment-preview-btn">Preview</button>
+          {% endif %}
+          <a class="btn-link attachment-download-btn"
+             href="{{ _att_base }}{{ att.cid|urlencode }}{{ _att_qs }}&disposition=attachment"
+             download="{{ att.filename|e }}">Download</a>
+        </span>
+      </li>
+      {% endfor %}
+    </ul>
+    <div class="attachment-preview-pane" id="attachment-preview-pane-{{ message.id }}" hidden></div>
+  </section>
+  <script>
+  (function () {
+    var root = document.currentScript.previousElementSibling;
+    if (!root || !root.classList || !root.classList.contains("attachments")) return;
+    var pane = root.querySelector(".attachment-preview-pane");
+
+    function escapeHtml(s) {
+      return String(s)
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+    }
+
+    function renderImage(url) {
+      pane.innerHTML = '<img class="attachment-preview-img" src="' + escapeHtml(url) + '" alt="">';
+    }
+    function renderPdf(url) {
+      pane.innerHTML = '<embed class="attachment-preview-pdf" src="' + escapeHtml(url) + '" type="application/pdf">';
+    }
+    function renderText(url) {
+      pane.innerHTML = '<pre class="attachment-preview-text">Loading…</pre>';
+      var pre = pane.firstChild;
+      fetch(url, { credentials: "same-origin" })
+        .then(function (r) { return r.text(); })
+        .then(function (txt) { pre.textContent = txt; })
+        .catch(function (e) { pre.textContent = "Failed to load: " + e; });
+    }
+
+    root.addEventListener("click", function (ev) {
+      var btn = ev.target.closest && ev.target.closest(".attachment-preview-btn");
+      if (!btn) return;
+      var chip = btn.closest(".attachment-chip");
+      if (!chip) return;
+      var kind = chip.getAttribute("data-attachment-kind");
+      var url = chip.getAttribute("data-attachment-url");
+      pane.hidden = false;
+      if (kind === "image") renderImage(url);
+      else if (kind === "pdf") renderPdf(url);
+      else if (kind === "text") renderText(url);
+      else { pane.hidden = true; }
+    });
+  })();
+  </script>
+  {% endif %}
+
+  <aside class="assistant-rail" aria-label="Send to assistant">
+    <h3>Send to assistant</h3>
+
+    <div class="rail-block">
+      <label class="rail-label">Reference</label>
+      <code class="rail-value" id="ref-{{ message.id }}">{{ reference }}</code>
+      <button type="button" class="btn-link"
+              onclick="mailpiCopy('ref-{{ message.id }}', this)">Copy</button>
+    </div>
+
+    <div class="rail-block">
+      <label class="rail-label">Suggested prompt</label>
+      <textarea class="rail-textarea" id="prompt-{{ message.id }}" rows="4">{{ default_prompt }}</textarea>
+      <button type="button" class="btn-link"
+              onclick="mailpiCopy('prompt-{{ message.id }}', this)">Copy prompt</button>
+    </div>
+
+    <div class="rail-block">
+      <label class="rail-label">Direct API call</label>
+      <code class="rail-value rail-curl" id="curl-{{ message.id }}">{{ curl_example }}</code>
+      <button type="button" class="btn-link"
+              onclick="mailpiCopy('curl-{{ message.id }}', this)">Copy curl</button>
+    </div>
+
+    <div class="rail-presets">
+      <span class="rail-label">Presets:</span>
+      <button type="button" class="btn-secondary"
+              onclick="mailpiPreset('prompt-{{ message.id }}', {{ presets.summarize|tojson }})">Summarize</button>
+      <button type="button" class="btn-secondary"
+              onclick="mailpiPreset('prompt-{{ message.id }}', {{ presets.draft_reply|tojson }})">Draft reply</button>
+      <button type="button" class="btn-secondary"
+              onclick="mailpiPreset('prompt-{{ message.id }}', {{ presets.action_items|tojson }})">Action items</button>
+      <button type="button" class="btn-secondary"
+              onclick="mailpiPreset('prompt-{{ message.id }}', {{ presets.custom|tojson }})">Custom…</button>
+    </div>
+  </aside>
+</article>
+</div>
+
+<script>
+  function mailpiCopy(id, btn) {
+    var el = document.getElementById(id);
+    if (!el) return;
+    var text = el.value !== undefined ? el.value : el.textContent;
+    navigator.clipboard.writeText(text).then(function () {
+      var orig = btn.textContent;
+      btn.textContent = 'Copied';
+      setTimeout(function () { btn.textContent = orig; }, 1200);
+    });
+  }
+  function mailpiPreset(id, text) {
+    var el = document.getElementById(id);
+    if (!el) return;
+    el.value = text;
+    el.focus();
+    navigator.clipboard.writeText(text);
+  }
+  // Wire reply / reply-all / forward / flag / move / trash / spam buttons.
+  (function () {
+    async function ensureFetch() {
+      if (window.mailpiAuth && window.mailpiAuth.fetch) return window.mailpiAuth.fetch;
+      return async function (url, opts) {
+        opts = opts || {};
+        opts.credentials = "same-origin";
+        var headers = opts.headers || {};
+        if (!headers["Authorization"]) {
+          var tk = "";
+          try { tk = sessionStorage.getItem("mailpi-compose-token") || ""; } catch (e) {}
+          if (!tk) {
+            var r = await fetch("/ui/compose/token", { credentials: "same-origin" });
+            if (r.ok) {
+              tk = (await r.text()).trim();
+              try { sessionStorage.setItem("mailpi-compose-token", tk); } catch (e) {}
+            }
+          }
+          if (tk) headers["Authorization"] = "Bearer " + tk;
+        }
+        if (opts.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
+        opts.headers = headers;
+        return fetch(url, opts);
+      };
+    }
+
+    async function flagMessage(btn) {
+      var account = btn.getAttribute("data-account") || "";
+      var folder = btn.getAttribute("data-folder") || "INBOX";
+      var mid = btn.getAttribute("data-message-id") || "";
+      if (!account || !mid) return;
+      // Track state on the button itself; default = not-flagged.
+      var nowFlagged = btn.getAttribute("data-flagged") === "1";
+      var newValue = !nowFlagged;
+      var ensure = await ensureFetch();
+      try {
+        var resp = await ensure("/api/messages/" + encodeURIComponent(mid) + "/flag", {
+          method: "POST",
+          body: JSON.stringify({ account: account, folder: folder, flag: "flagged", value: newValue }),
+        });
+        if (!resp.ok) {
+          var detail = "";
+          try { detail = (await resp.json()).detail || ""; } catch (e) {}
+          alert("Flag failed: " + resp.status + " " + detail);
+          return;
+        }
+        btn.setAttribute("data-flagged", newValue ? "1" : "0");
+        btn.textContent = newValue ? "Unflag" : "Flag";
+      } catch (e) {
+        alert("Flag error: " + e);
+      }
+    }
+
+    async function openMovePicker(btn) {
+      var account = btn.getAttribute("data-account") || "";
+      var folder = btn.getAttribute("data-folder") || "INBOX";
+      var mid = btn.getAttribute("data-message-id") || "";
+      if (!account || !mid) return;
+      var host = document.getElementById("msg-move-picker-host-" + mid);
+      if (!host) return;
+      var url = "/ui/inbox/move-picker?account=" + encodeURIComponent(account)
+        + "&exclude=" + encodeURIComponent(folder);
+      try {
+        var r = await fetch(url, { credentials: "same-origin" });
+        if (!r.ok) { alert("Move picker failed: " + r.status); return; }
+        host.innerHTML = await r.text();
+        host.hidden = false;
+        host.setAttribute("data-msg-id", mid);
+        host.setAttribute("data-account", account);
+        host.setAttribute("data-folder", folder);
+      } catch (e) {
+        alert("Move picker error: " + e);
+      }
+    }
+
+    async function runMessageMove(host, targetFolder) {
+      var account = host.getAttribute("data-account") || "";
+      var folder = host.getAttribute("data-folder") || "INBOX";
+      var mid = host.getAttribute("data-msg-id") || "";
+      if (!account || !mid || !targetFolder) return;
+      var ensure = await ensureFetch();
+      try {
+        var resp = await ensure("/api/messages/" + encodeURIComponent(mid) + "/move", {
+          method: "POST",
+          body: JSON.stringify({ account: account, folder_from: folder, folder: targetFolder }),
+        });
+        if (!resp.ok) {
+          var detail = "";
+          try { detail = (await resp.json()).detail || ""; } catch (e) {}
+          alert("Move failed: " + resp.status + " " + detail);
+          return;
+        }
+        // Same close-pane behavior as trash/spam.
+        var preview = document.getElementById("message-preview");
+        if (preview) preview.innerHTML = '<div class="preview-empty muted">Select a message.</div>';
+        document.body.classList.remove("show-right");
+        if (window.htmx) {
+          window.htmx.ajax("GET",
+            "/ui/inbox/envelopes?account=" + encodeURIComponent(account)
+              + "&folder=" + encodeURIComponent(folder),
+            { target: "#envelope-list", swap: "innerHTML" });
+        }
+      } catch (e) {
+        alert("Move error: " + e);
+      }
+    }
+
+    async function routeMessage(act, btn) {
+      var account = btn.getAttribute("data-account") || "";
+      var folder = btn.getAttribute("data-folder") || "INBOX";
+      var mid = btn.getAttribute("data-message-id") || "";
+      if (!account || !mid) return;
+      var verb = (act === "trash") ? "Move to Trash" : "Mark as Spam";
+      if (!confirm(verb + "?")) return;
+      try {
+        var ensure = (window.mailpiAuth && window.mailpiAuth.fetch)
+          ? window.mailpiAuth.fetch
+          : async function (url, opts) {
+              opts = opts || {};
+              opts.credentials = "same-origin";
+              var headers = opts.headers || {};
+              if (!headers["Authorization"]) {
+                var tk = "";
+                try { tk = sessionStorage.getItem("mailpi-compose-token") || ""; } catch (e) {}
+                if (!tk) {
+                  var r = await fetch("/ui/compose/token", { credentials: "same-origin" });
+                  if (r.ok) {
+                    tk = (await r.text()).trim();
+                    try { sessionStorage.setItem("mailpi-compose-token", tk); } catch (e) {}
+                  }
+                }
+                if (tk) headers["Authorization"] = "Bearer " + tk;
+              }
+              if (opts.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
+              opts.headers = headers;
+              return fetch(url, opts);
+            };
+        var resp = await ensure("/api/messages/" + encodeURIComponent(mid) + "/" + act, {
+          method: "POST",
+          body: JSON.stringify({ account: account, folder: folder }),
+        });
+        if (!resp.ok) {
+          var detail = "";
+          try { detail = (await resp.json()).detail || ""; } catch (e) {}
+          alert(verb + " failed: " + resp.status + " " + detail);
+          return;
+        }
+        // Close the right pane and refresh the middle list.
+        var preview = document.getElementById("message-preview");
+        if (preview) preview.innerHTML = '<div class="preview-empty muted">Select a message.</div>';
+        document.body.classList.remove("show-right");
+        if (window.htmx) {
+          window.htmx.ajax("GET",
+            "/ui/inbox/envelopes?account=" + encodeURIComponent(account)
+              + "&folder=" + encodeURIComponent(folder),
+            { target: "#envelope-list", swap: "innerHTML" });
+        }
+      } catch (e) {
+        alert(verb + " error: " + e);
+      }
+    }
+
+    document.addEventListener("click", function (ev) {
+      // Move-picker buttons (rendered inside any msg-move-picker-host).
+      var go = ev.target.closest && ev.target.closest(".move-picker-go");
+      if (go) {
+        var host = go.closest(".move-picker-host");
+        var sel = go.parentElement && go.parentElement.querySelector(".move-picker-select");
+        if (host && sel && sel.value && host.id.indexOf("msg-move-picker-host-") === 0) {
+          ev.preventDefault();
+          runMessageMove(host, sel.value);
+          return;
+        }
+      }
+      var cancel = ev.target.closest && ev.target.closest(".move-picker-cancel");
+      if (cancel) {
+        var hostC = cancel.closest(".move-picker-host");
+        if (hostC && hostC.id.indexOf("msg-move-picker-host-") === 0) {
+          ev.preventDefault();
+          hostC.innerHTML = "";
+          hostC.hidden = true;
+          return;
+        }
+      }
+      var btn = ev.target.closest && ev.target.closest("[data-msg-action]");
+      if (!btn) return;
+      var act = btn.getAttribute("data-msg-action");
+      if (act === "trash" || act === "spam") {
+        ev.preventDefault();
+        routeMessage(act, btn);
+        return;
+      }
+      if (act === "flag") {
+        ev.preventDefault();
+        flagMessage(btn);
+        return;
+      }
+      if (act === "move") {
+        ev.preventDefault();
+        openMovePicker(btn);
+        return;
+      }
+      var wrap = btn.closest(".msg-actions");
+      if (!wrap || !window.mailpiCompose) return;
+      var raw = wrap.getAttribute("data-message-payload");
+      var env;
+      try { env = JSON.parse(raw); } catch (e) { return; }
+      if (act === "reply") window.mailpiCompose.reply(env);
+      else if (act === "reply-all") window.mailpiCompose.replyAll(env);
+      else if (act === "forward") window.mailpiCompose.forward(env);
+    });
+  })();
+</script>
+{% endif %}

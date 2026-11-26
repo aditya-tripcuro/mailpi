@@ -1,0 +1,26 @@
+<tr id="webhook-{{ sub.id }}">
+  <td>{{ sub.label or "—" }}</td>
+  <td class="muted small" style="word-break:break-all">{{ sub.url }}</td>
+  <td class="muted small">{{ sub.events }}</td>
+  <td class="muted small">{{ sub.created_at }}</td>
+  <td class="cell-actions">
+    <button
+      type="button"
+      class="btn-icon"
+      hx-post="/ui/settings/webhooks/{{ sub.id }}/test"
+      hx-target="#webhook-test-{{ sub.id }}"
+      hx-swap="innerHTML">
+      Test
+    </button>
+    <span id="webhook-test-{{ sub.id }}" class="small"></span>
+    <button
+      type="button"
+      class="btn-icon btn-danger"
+      hx-post="/ui/settings/webhooks/{{ sub.id }}/delete"
+      hx-target="#webhook-{{ sub.id }}"
+      hx-swap="outerHTML"
+      hx-confirm="Delete webhook subscriber '{{ sub.label or sub.url }}'?">
+      Delete
+    </button>
+  </td>
+</tr>

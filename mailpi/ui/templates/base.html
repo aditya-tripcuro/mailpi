@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{% block title %}Mailpi{% endblock %}</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/htmx.min.js"></script>
+  <script src="/static/csrf.js" defer></script>
+  <script src="/static/compose.js" defer></script>
+  <script src="/static/keyboard.js" defer></script>
+  <script src="/static/prefetch.js" defer></script>
+</head>
+<body{% if active_nav == 'inbox' %} class="body-inbox"{% endif %}{% if selected_account %} data-active-account="{{ selected_account }}"{% endif %}{% if csrf_token and csrf_token != '' %} hx-headers='{"X-Mailpi-CSRF": "{{ csrf_token }}"}'{% endif %}>
+  {% block chrome %}
+  {% if user %}
+  <nav class="topnav">
+    <div class="topnav-inner">
+      <a class="brand" href="/ui/inbox" title="Mailpi">M</a>
+      {% if active_nav == 'inbox' %}
+      <form class="topbar-search" action="/ui/inbox" method="get" role="search">
+        <input type="hidden" name="account" value="{{ selected_account or '' }}">
+        <input type="hidden" name="folder" value="{{ selected_folder or 'INBOX' }}">
+        <input type="search"
+               name="q"
+               value="{{ q or '' }}"
+               placeholder="Search mail"
+               autocomplete="off"
+               aria-label="Search mail"
+               hx-get="/ui/inbox/envelopes"
+               hx-trigger="keyup changed delay:400ms, search"
+               hx-include="closest form"
+               hx-target="#envelope-list"
+               hx-swap="innerHTML"
+               hx-push-url="false">
+        <noscript><button type="submit" class="btn-secondary">Search</button></noscript>
+      </form>
+      {% if q %}
+      <a class="search-clear muted small"
+         href="/ui/inbox?account={{ selected_account or '' }}&folder={{ selected_folder or 'INBOX' }}"
+         title="Clear search">
+        Showing results for "<strong>{{ q }}</strong>" · Clear
+      </a>
+      {% endif %}
+      <div class="topbar-account-switcher">
+        <select aria-label="Account"
+                onchange="if(this.value){window.location.href='/ui/inbox?account='+encodeURIComponent(this.value)+'&folder=INBOX';}">
+          <option value="" {% if not selected_account %}selected{% endif %}>All accounts</option>
+          {% for a in (accounts or []) %}
+            {% if not a.alias_of %}
+            <option value="{{ a.name }}" {% if a.name == selected_account %}selected{% endif %}>{{ a.name }}</option>
+            {% endif %}
+          {% endfor %}
+        </select>
+      </div>
+      <button type="button" class="topbar-compose" data-compose-trigger>
+        <span class="topbar-compose-plus" aria-hidden="true">+</span>
+        <span class="topbar-compose-label">Compose</span>
+      </button>
+      <div class="topbar-density" role="group" aria-label="Density">
+        <button type="button" data-density="comfortable" onclick="mailpiSetDensity('comfortable')" title="Comfortable">▤</button>
+        <button type="button" data-density="cozy" onclick="mailpiSetDensity('cozy')" title="Cozy">▥</button>
+        <button type="button" data-density="compact" onclick="mailpiSetDensity('compact')" title="Compact">▦</button>
+      </div>
+      {% endif %}
+      <ul class="nav-links">
+        <li><a href="/ui/inbox" class="{% if active_nav == 'inbox' %}active{% endif %}">Inbox</a></li>
+        <li><a href="/ui/search" class="{% if active_nav == 'search' %}active{% endif %}">Search</a></li>
+        <li><a href="/ui/dashboard" class="{% if active_nav == 'dashboard' %}active{% endif %}">Dashboard</a></li>
+        <li><a href="/ui/accounts" class="{% if active_nav == 'accounts' %}active{% endif %}">Accounts</a></li>
+        <li><a href="/ui/entities" class="{% if active_nav == 'entities' %}active{% endif %}">Entities</a></li>
+        <li><a href="/ui/integrations" class="{% if active_nav == 'integrations' %}active{% endif %}">Integrations</a></li>
+        <li><a href="/ui/settings" class="{% if active_nav == 'settings' %}active{% endif %}">Settings</a></li>
+      </ul>
+      <div class="nav-user">
+        <span class="user-name">{{ user }}</span>
+        <form method="post" action="/ui/logout" class="inline-form">
+          <button type="submit" class="btn-link">Log out</button>
+        </form>
+      </div>
+    </div>
+  </nav>
+  {% endif %}
+  {% endblock %}
+  <main class="container">
+    {% block content %}{% endblock %}
+  </main>
+  <dialog id="kbd-help" class="kbd-help-dialog" aria-label="Keyboard shortcuts">
+    <form method="dialog" class="kbd-help-form">
+      <h2 class="kbd-help-title">Keyboard shortcuts</h2>
+      <table class="kbd-help-table">
+        <tbody>
+          <tr><th><kbd>j</kbd></th><td>Next message</td></tr>
+          <tr><th><kbd>k</kbd></th><td>Previous message</td></tr>
+          <tr><th><kbd>o</kbd> / <kbd>Enter</kbd></th><td>Open selected</td></tr>
+          <tr><th><kbd>e</kbd></th><td>Archive</td></tr>
+          <tr><th><kbd>#</kbd></th><td>Delete (move to Trash)</td></tr>
+          <tr><th><kbd>!</kbd></th><td>Report spam</td></tr>
+          <tr><th><kbd>s</kbd></th><td>Toggle star</td></tr>
+          <tr><th><kbd>r</kbd></th><td>Reply</td></tr>
+          <tr><th><kbd>a</kbd></th><td>Reply all</td></tr>
+          <tr><th><kbd>f</kbd></th><td>Forward</td></tr>
+          <tr><th><kbd>c</kbd></th><td>Compose</td></tr>
+          <tr><th><kbd>/</kbd></th><td>Focus search</td></tr>
+          <tr><th><kbd>g</kbd> <kbd>i</kbd></th><td>Go to Inbox</td></tr>
+          <tr><th><kbd>g</kbd> <kbd>d</kbd></th><td>Go to Drafts</td></tr>
+          <tr><th><kbd>g</kbd> <kbd>s</kbd></th><td>Go to Sent</td></tr>
+          <tr><th><kbd>?</kbd></th><td>Show this help</td></tr>
+        </tbody>
+      </table>
+      <menu class="kbd-help-actions">
+        <button type="submit" class="btn-secondary">Close</button>
+      </menu>
+    </form>
+  </dialog>
+  <script>
+    // Density toggle: cycles cozy -> compact -> comfortable. Persists in localStorage.
+    (function () {
+      var KEY = 'mailpi-density';
+      var allowed = ['comfortable', 'cozy', 'compact'];
+      function apply(d) {
+        if (allowed.indexOf(d) < 0) d = 'cozy';
+        document.documentElement.setAttribute('data-density', d);
+        var btns = document.querySelectorAll('.topbar-density button');
+        btns.forEach(function (b) {
+          if (b.getAttribute('data-density') === d) b.classList.add('active');
+          else b.classList.remove('active');
+        });
+      }
+      window.mailpiSetDensity = function (d) {
+        try { localStorage.setItem(KEY, d); } catch (e) {}
+        apply(d);
+      };
+      var initial;
+      try { initial = localStorage.getItem(KEY) || 'cozy'; } catch (e) { initial = 'cozy'; }
+      apply(initial);
+    })();
+  </script>
+</body>
+</html>

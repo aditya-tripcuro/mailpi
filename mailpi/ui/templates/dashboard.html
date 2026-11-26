@@ -1,0 +1,170 @@
+{% extends "base.html" %}
+{% block title %}Dashboard — Mailpi{% endblock %}
+{% block content %}
+<section class="settings-shell">
+  <h1>Dashboard</h1>
+
+  <div class="dash-grid">
+    {# ---------- Storage ---------- #}
+    <section class="dash-tile" id="storage">
+      <div class="dash-tile-header">
+        <h2>Storage</h2>
+        <form method="post" action="/ui/dashboard/refresh-storage" class="inline-form">
+          <button type="submit" class="btn-secondary" title="Run du for every account; may take a minute on large maildirs">Refresh</button>
+        </form>
+      </div>
+      <table class="settings-table">
+        <thead><tr><th>Account</th><th>Size</th><th>Files</th><th>Computed</th></tr></thead>
+        <tbody>
+          {% for a in accounts %}
+            {% set s = storage.get(a.name) or {} %}
+            <tr>
+              <td><code>{{ a.name }}</code></td>
+              <td>
+                {% if s.bytes %}{{ '%.2f' % (s.bytes / 1024 / 1024 / 1024) }} GiB{% else %}—{% endif %}
+              </td>
+              <td>{{ s.files or '—' }}</td>
+              <td class="muted small">{{ s.computed_at or 'never (click Refresh)' }}</td>
+            </tr>
+          {% endfor %}
+          <tr class="dash-total">
+            <td><strong>Total</strong></td>
+            <td><strong>{{ '%.2f' % (total_bytes / 1024 / 1024 / 1024) }} GiB</strong></td>
+            <td colspan="2" class="muted small">across {{ accounts|length }} real accounts</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    {# ---------- Prune + Sync history ---------- #}
+    <section class="dash-tile" id="prune-sync">
+      <h2>Prune &amp; sync</h2>
+      <div class="dash-subsection">
+        <h3>Last prune</h3>
+        {% if last_prune %}
+          <p>
+            <code>{{ last_prune.finished_at }}</code> &middot;
+            removed <strong>{{ last_prune.files_removed }}</strong> files
+            ({{ '%.1f' % (last_prune.bytes_removed / 1024 / 1024) }} MiB)
+          </p>
+          <p class="muted small">Total reclaimed all-time: {{ '%.2f' % (total_pruned / 1024 / 1024 / 1024) }} GiB</p>
+        {% else %}
+          <p class="muted small">No prune runs recorded yet. The timer fires daily at 00:01 +15min jitter.</p>
+        {% endif %}
+      </div>
+      <div class="dash-subsection">
+        <h3>Database (app.db)</h3>
+        <p>
+          <strong>{{ '%.2f' % (db_info.bytes / 1024 / 1024 / 1024) }} GiB</strong>
+          {% if db_info.wal_bytes %}<span class="muted small">+ {{ '%.1f' % (db_info.wal_bytes / 1024 / 1024) }} MiB WAL</span>{% endif %}
+          &middot; {{ '%.1f%%' % (db_info.fragmentation * 100) }} fragmented
+          {% if db_info.vacuum_reclaimable_bytes > 1024 * 1024 %}
+            <span class="muted small">(VACUUM would reclaim ~{{ '%.0f' % (db_info.vacuum_reclaimable_bytes / 1024 / 1024) }} MiB)</span>
+          {% endif %}
+        </p>
+        {% if db_info.tables %}
+        <details>
+          <summary class="muted small">largest tables</summary>
+          <table class="settings-table">
+            <tbody>
+              {% for name, size in db_info.tables.items() %}
+              <tr><td><code>{{ name }}</code></td><td>{{ '%.1f' % (size / 1024 / 1024) }} MiB</td></tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </details>
+        {% endif %}
+        <p class="muted small">
+          Maintenance runs nightly 03:30; VACUUM fires monthly when fragmentation &gt; 10%.
+          {% if last_vacuum %}Last: {{ last_vacuum }}.{% else %}Never run yet.{% endif %}
+        </p>
+        <form method="post" action="/ui/dashboard/vacuum" class="inline-form">
+          <button type="submit" class="btn-secondary" title="Rewrites app.db to reclaim free pages. Takes ~a minute per GiB; needs the DB idle.">Vacuum now</button>
+        </form>
+        <form method="post" action="/ui/dashboard/prune" class="inline-form">
+          <button type="submit" class="btn-secondary" title="Run the age-based maildir prune immediately">Prune mail now</button>
+        </form>
+      </div>
+      <div class="dash-subsection">
+        <h3>Per-account sync</h3>
+        <table class="settings-table">
+          <thead><tr><th>Account</th><th>Status</th><th>Last synced</th></tr></thead>
+          <tbody>
+            {% for a in accounts %}
+              <tr>
+                <td><code>{{ a.name }}</code></td>
+                <td>
+                  {% if a.status.startswith('error') %}
+                    <span class="sync-error">{{ a.status }}</span>
+                  {% elif a.status == 'syncing' %}
+                    <span class="sync-syncing">syncing…</span>
+                  {% else %}
+                    <span class="sync-ok">{{ a.status }}</span>
+                  {% endif %}
+                </td>
+                <td class="muted small">{{ a.last_synced_at or '—' }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    {# ---------- Classifier + LLM ---------- #}
+    <section class="dash-tile" id="classifier">
+      <h2>Classifier &amp; LLM</h2>
+      <div class="dash-subsection">
+        <h3>Categories</h3>
+        <ul class="dash-cat-list">
+          {% for c in categories %}
+            <li>
+              <span class="cat-dot" style="background:{{ c.color }}"></span>
+              <span class="cat-display">{{ c.display }}</span>
+              <span class="cat-count">{{ category_counts.get(c.name, 0) }}</span>
+            </li>
+          {% endfor %}
+        </ul>
+      </div>
+      <div class="dash-subsection">
+        <h3>Rules</h3>
+        <p>{{ rules_enabled }} enabled / {{ rules_total }} total &middot;
+           <a href="/ui/settings#rules" class="btn-link">manage</a></p>
+      </div>
+      <div class="dash-subsection">
+        <h3>LLM</h3>
+        <p>
+          provider: <code>{{ llm_cfg.provider }}</code>
+          {% if llm_cfg.model %} &middot; <code>{{ llm_cfg.model }}</code>{% endif %}
+        </p>
+        <p>today: <code>${{ llm_cfg.spend_today }}</code> / budget <code>${{ llm_cfg.budget }}</code>
+           &middot; <a href="/ui/settings#classifier" class="btn-link">settings</a></p>
+      </div>
+    </section>
+
+    {# ---------- Cache + profiles ---------- #}
+    <section class="dash-tile" id="cache">
+      <h2>Cache &amp; profiles</h2>
+      <div class="dash-subsection">
+        <h3>Body cache</h3>
+        <p>
+          {{ cache_stats.rows }} rendered messages cached &middot;
+          {{ '%.1f' % (cache_stats.bytes / 1024 / 1024) }} MiB
+        </p>
+      </div>
+      <div class="dash-subsection">
+        <h3>Sender preferences</h3>
+        <p>{{ trusted_senders_n }} trusted &middot; {{ blocked_image_senders_n }} image-blocked</p>
+      </div>
+      <div class="dash-subsection">
+        <h3>Profiles</h3>
+        <ul class="dash-kind-list">
+          {% for kind in ['person', 'org', 'other'] %}
+            <li><strong>{{ entity_kinds.get(kind, 0) }}</strong> {{ kind }}</li>
+          {% endfor %}
+        </ul>
+        <p><a href="/ui/entities" class="btn-link">Browse profiles</a></p>
+      </div>
+    </section>
+  </div>
+</section>
+{% endblock %}

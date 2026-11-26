@@ -1,0 +1,309 @@
+{% extends "base.html" %}
+{% block title %}Integrations — Mailpi{% endblock %}
+{% block content %}
+<section class="page integrations-page">
+  <header class="page-header">
+    <h1>Integrations</h1>
+    <p class="subtitle">Per-agent setup recipes. Each section is self-contained: copy the snippet, run the test command, you're connected.</p>
+  </header>
+
+  <div class="integrations-toc">
+    <strong>Jump to:</strong>
+    <a href="#claude-code">Claude Code</a>
+    <a href="#claude-desktop">Claude Desktop</a>
+    <a href="#codex-cli">Codex CLI</a>
+    <a href="#gemini-cli">Gemini CLI</a>
+    <a href="#cursor-windsurf">Cursor / Windsurf</a>
+    <a href="#hermes">Hermes</a>
+    <a href="#openclaw">OpenClaw / Clawdbot</a>
+    <a href="#ollama">Ollama scripts</a>
+    <a href="#cron">Cron / scheduled</a>
+    <a href="#mobile">Mobile (Tailscale)</a>
+    <a href="#entity-profiles">Entity profiles</a>
+  </div>
+
+  <p class="muted small">Need a token for a non-MCP agent? <a href="/ui/settings#tokens">Issue one in Settings</a>.</p>
+
+  <section id="claude-code" class="integration">
+    <h2>1. Claude Code (terminal)</h2>
+    <p>MCP via SSH stdio. Add this to your <code>~/.claude.json</code> (or <code>C:\Users\&lt;you&gt;\.claude.json</code> on Windows) under <code>mcpServers</code>:</p>
+    <pre><code>{
+  "mcpServers": {
+    "mailpi": {
+      "command": "ssh",
+      "args": [
+        "mailpi",
+        "{{ uv_path }}", "run", "--project", "{{ project_dir }}",
+        "python", "-m", "mailpi.mcp_server"
+      ]
+    }
+  }
+}</code></pre>
+    <p class="hint">Test: <code>claude mcp list</code> should show <code>mailpi</code>.</p>
+    <p class="agent-cta"><a href="/ui/settings?label=claude-code#tokens">Issue token for Claude Code (HTTP fallback) &rarr;</a></p>
+  </section>
+
+  <section id="claude-desktop" class="integration">
+    <h2>2. Claude Desktop</h2>
+    <p>Same JSON, different file: <code>%APPDATA%\Claude\claude_desktop_config.json</code> on Windows, <code>~/Library/Application Support/Claude/claude_desktop_config.json</code> on macOS.</p>
+    <pre><code>{
+  "mcpServers": {
+    "mailpi": {
+      "command": "ssh",
+      "args": [
+        "mailpi",
+        "{{ uv_path }}", "run", "--project", "{{ project_dir }}",
+        "python", "-m", "mailpi.mcp_server"
+      ]
+    }
+  }
+}</code></pre>
+    <p class="hint">Test: restart Claude Desktop, then check the tools menu — <code>mailpi</code> tools should be listed.</p>
+    <p class="agent-cta"><a href="/ui/settings?label=claude-desktop#tokens">Issue token for Claude Desktop &rarr;</a></p>
+  </section>
+
+  <section id="codex-cli" class="integration">
+    <h2>3. Codex CLI (OpenAI)</h2>
+    <p>TOML, in <code>~/.codex/config.toml</code>:</p>
+    <pre><code>[mcp_servers.mailpi]
+command = "ssh"
+args = ["mailpi", "{{ uv_path }}", "run", "--project", "{{ project_dir }}", "python", "-m", "mailpi.mcp_server"]</code></pre>
+    <p class="hint">Test: <code>codex mcp list</code> (or whatever the current Codex CLI command is) should show <code>mailpi</code>.</p>
+    <p class="agent-cta"><a href="/ui/settings?label=codex-cli#tokens">Issue token for Codex CLI &rarr;</a></p>
+  </section>
+
+  <section id="gemini-cli" class="integration">
+    <h2>4. Gemini CLI (Google)</h2>
+    <p>JSON, in <code>~/.gemini/settings.json</code>:</p>
+    <pre><code>{
+  "mcpServers": {
+    "mailpi": {
+      "command": "ssh",
+      "args": [
+        "mailpi",
+        "{{ uv_path }}", "run", "--project", "{{ project_dir }}",
+        "python", "-m", "mailpi.mcp_server"
+      ]
+    }
+  }
+}</code></pre>
+    <p class="hint">Test: launch <code>gemini</code>, ask "list my mailpi accounts" — it should call <code>list_accounts</code>.</p>
+    <p class="agent-cta"><a href="/ui/settings?label=gemini-cli#tokens">Issue token for Gemini CLI &rarr;</a></p>
+  </section>
+
+  <section id="cursor-windsurf" class="integration">
+    <h2>5. Cursor / Windsurf</h2>
+    <p>Cursor reads <code>~/.cursor/mcp.json</code>; Windsurf reads <code>~/.codeium/windsurf/mcp_config.json</code>. Same shape:</p>
+    <pre><code>{
+  "mcpServers": {
+    "mailpi": {
+      "command": "ssh",
+      "args": [
+        "mailpi",
+        "{{ uv_path }}", "run", "--project", "{{ project_dir }}",
+        "python", "-m", "mailpi.mcp_server"
+      ]
+    }
+  }
+}</code></pre>
+    <p class="hint">Test: open the editor's MCP/tools panel — <code>mailpi</code> should be listed.</p>
+    <p class="agent-cta"><a href="/ui/settings?label=cursor#tokens">Issue token for Cursor &rarr;</a></p>
+  </section>
+
+  <section id="hermes" class="integration">
+    <h2>6. Hermes (NousResearch)</h2>
+    <p>SSH subagent backend pointed at <code>{{ ssh_user }}@mailpi</code>. The subagent's shell <em>is</em> on the Pi, so it runs <code>himalaya</code> directly with no per-call round-trip.</p>
+    <pre><code>backend:
+  type: ssh
+  host: mailpi
+  user: {{ ssh_user }}
+  identity_file: ~/.ssh/mailpi
+  exec: bash
+tools:
+  - name: list_envelopes
+    cmd: "himalaya envelope list -a {{account}} -o json"
+  - name: read_message
+    cmd: "himalaya message read -a {{account}} {{id}} -o json"</code></pre>
+    <p class="hint">Test: <code>ssh mailpi "himalaya account list -o json"</code> should return JSON without prompting for a password.</p>
+    <p class="agent-cta"><a href="/ui/settings?label=hermes#tokens">Issue token for Hermes (HTTP fallback) &rarr;</a></p>
+  </section>
+
+  <section id="openclaw" class="integration">
+    <h2>7. OpenClaw / Clawdbot (HTTP)</h2>
+    <p>Bearer-token HTTP. Issue a <code>read</code>-scope token first, then run a routine — fetch envelopes, summarize via Ollama, store the digest.</p>
+    <pre><code>#!/usr/bin/env bash
+set -euo pipefail
+TOKEN="${MAILPI_TOKEN:?set MAILPI_TOKEN}"
+HOST="{{ base_url }}"
+SINCE=$(cat ~/.cache/clawdbot/last-check 2&gt;/dev/null || date -Iseconds -d '1 hour ago')
+
+ENVELOPES=$(curl -fsSL -H "Authorization: Bearer $TOKEN" \
+  "$HOST/api/envelopes?account={{ example_account }}&size=200")
+
+echo "$ENVELOPES" | ollama run llama3 \
+  "Summarize each of these emails in one sentence:" \
+  &gt; ~/digests/mail-$(date +%Y%m%dT%H%M).md
+
+mkdir -p ~/.cache/clawdbot
+date -Iseconds &gt; ~/.cache/clawdbot/last-check</code></pre>
+    <p class="hint">Test: <code>curl -H "Authorization: Bearer $MAILPI_TOKEN" "$HOST/api/accounts"</code> &rarr; JSON list of accounts.</p>
+    <p class="agent-cta"><a href="/ui/settings?label=clawdbot-hourly#tokens">Issue read-scope token for Clawdbot &rarr;</a></p>
+  </section>
+
+  <section id="ollama" class="integration">
+    <h2>8. Ollama-driven scripts (Python)</h2>
+    <p>Bearer token + <code>requests</code> + Ollama's local API. Drop this anywhere a Python interpreter runs.</p>
+    <pre><code>import os, requests
+
+TOKEN = os.environ["MAILPI_TOKEN"]
+HOST = "{{ base_url }}"
+
+envs = requests.get(
+    f"{HOST}/api/envelopes",
+    params={"account": "{{ example_account }}", "size": 50},
+    headers={"Authorization": f"Bearer {TOKEN}"},
+    verify=True,
+    timeout=30,
+).json()
+
+prompt = "Summarize each email in one sentence:\n" + "\n".join(
+    f"- {e.get('subject','(no subject)')} ({e.get('from','?')})" for e in envs
+)
+
+resp = requests.post(
+    "http://localhost:11434/api/generate",
+    json={"model": "llama3", "prompt": prompt, "stream": False},
+    timeout=120,
+).json()
+
+print(resp["response"])</code></pre>
+    <p class="hint">Test: run the script — should print a numbered summary of recent envelopes.</p>
+    <p class="agent-cta"><a href="/ui/settings?label=ollama-script#tokens">Issue read-scope token for Ollama &rarr;</a></p>
+  </section>
+
+  <section id="cron" class="integration">
+    <h2>9. Cron / scheduled tasks</h2>
+    <p>Wrap the HTTP API in a tiny shell script and crontab it. Token is stored in a 0600 env file.</p>
+    <pre><code># crontab -e
+*/15 * * * * ~/bin/mailpi-digest.sh &gt;&gt; ~/log/mailpi-digest.log 2&gt;&amp;1
+
+# ~/bin/mailpi-digest.sh
+#!/usr/bin/env bash
+set -euo pipefail
+source ~/.config/mailpi/token.env   # exports MAILPI_TOKEN
+HOST="{{ base_url }}"
+curl -fsSL -H "Authorization: Bearer $MAILPI_TOKEN" \
+  "$HOST/api/envelopes?account={{ example_account }}&size=20" \
+  | jq -r '.[] | "- \(.subject) [\(.from)]"' \
+  | tee -a ~/Notes/mail-digest-$(date +%Y%m%d).md</code></pre>
+    <p class="hint">Test: <code>bash ~/bin/mailpi-digest.sh</code> &mdash; should append a markdown digest with no errors.</p>
+    <p class="agent-cta"><a href="/ui/settings?label=cron-digest#tokens">Issue read-scope token for cron &rarr;</a></p>
+  </section>
+
+  <section id="mobile" class="integration">
+    <h2>10. Mobile (Tailscale on phone)</h2>
+    <p>Install Tailscale on iOS/Android, sign in to the same tailnet, then open <a href="{{ base_url }}/">{{ base_url }}/</a> in mobile Safari/Chrome &mdash; the responsive UI is the same one you're using now.</p>
+    <p>For shortcuts, iOS Shortcuts &rarr; "Get Contents of URL" with this configuration:</p>
+    <pre><code>URL:     {{ base_url }}/api/envelopes?account={{ example_account }}&size=10
+Method:  GET
+Headers: Authorization: Bearer YOUR_MAILPI_TOKEN
+         Accept: application/json</code></pre>
+    <p class="hint">Test: run the shortcut &mdash; should return a JSON array. Pipe it through "Get Dictionary Value" &rarr; "subject" to display recent subjects in a notification.</p>
+    <p class="agent-cta"><a href="/ui/settings?label=mobile-shortcut#tokens">Issue read-scope token for mobile &rarr;</a></p>
+  </section>
+
+  <section id="entity-profiles" class="integration">
+    <h2>11. Entity profiles (agent usage pattern)</h2>
+    <p>The Pi remembers people, organizations, and other entities across sessions. Any agent can read a profile, enrich it from new mail, and the next agent &mdash; even a different model from a different vendor &mdash; sees the enriched profile. Same source of truth, every caller.</p>
+
+    <h3>Worked example: &ldquo;Find me all emails related to Jane Doe&rdquo;</h3>
+    <ol class="entity-flow">
+      <li>Agent calls <code>get_entity("Jane Doe")</code>. If a profile exists, it gets aliases + emails + affiliations injected.</li>
+      <li>Agent runs <code>list_envelopes(query="from jane@example.com or from jane")</code> for each known identifier.</li>
+      <li>Agent reads top messages, summarizes.</li>
+      <li>While reading, the agent extracts new facts (a new phone number, a new org affiliation, a new alias) and calls <code>upsert_entity(...)</code> to merge them. The next query benefits.</li>
+    </ol>
+
+    <h3>MCP example (Claude Code / Codex / Gemini share this exactly)</h3>
+    <pre><code>You: "Use mailpi to find what we know about Jane Doe and update the profile from any new mail."
+
+Claude:
+&rarr; calls get_entity(name="Jane Doe")
+&rarr; gets {emails: ["jane@example.com"], aliases: ["Jane"], affiliations: [{org: "Example Corp", role: "Founder &amp; CEO"}], mention_count: 7}
+&rarr; calls list_envelopes(account="{{ example_account }}", query="from jane@example.com")
+&rarr; reads top 3 messages
+&rarr; extracts new fact: phone "+1-401-555-0123"
+&rarr; calls upsert_entity(name="Jane Doe", kind="person", fields={phones: ["+1-401-555-0123"]}, source_message_id=..., source_account=...)
+&rarr; entity is enriched; conflict log appended in free_notes if any scalar changed</code></pre>
+
+    <h3>HTTP example (cron / curl-based agents)</h3>
+    <pre><code>TOKEN=$MAILPI_TOKEN  # write scope
+curl -sH "Authorization: Bearer $TOKEN" \
+  "{{ base_url }}/api/entities/Jane%20Doe"
+
+curl -sX POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  "{{ base_url }}/api/entities" \
+  -d '{
+    "name": "Jane Doe",
+    "kind": "person",
+    "fields": {"phones": ["+1-401-555-0123"]},
+    "source_message_id": "1736",
+    "source_account": "{{ example_account }}"
+  }'</code></pre>
+
+    <h3>Tool reference</h3>
+    <table class="entity-tools">
+      <thead>
+        <tr><th>Tool</th><th>Use</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>get_entity(name)</code></td><td>Look up by canonical name or any alias</td></tr>
+        <tr><td><code>search_entities(query)</code></td><td>Fuzzy across names, aliases, free_notes</td></tr>
+        <tr><td><code>upsert_entity(name, kind, fields, ...)</code></td><td>Deep-merge new facts; auto-link source message</td></tr>
+        <tr><td><code>link_entity_to_message(name, account, message_id, role)</code></td><td>Cross-reference</td></tr>
+        <tr><td><code>get_entities_in_message(account, message_id)</code></td><td>Reverse lookup</td></tr>
+        <tr><td><code>delete_entity(name)</code></td><td>Manual cleanup; cascades to aliases + mentions</td></tr>
+      </tbody>
+    </table>
+
+    <p class="hint"><strong>Works:</strong> entity profiles persist across agents and sessions. Conflicts logged into <code>free_notes</code> with timestamp + source. Confidence drops on conflict.</p>
+    <p class="hint"><strong>Doesn't yet:</strong> automatic extraction at sync time (Phase 5). Profiles only update when an agent explicitly calls <code>upsert_entity</code>. SQLCipher at-rest encryption is also Phase 5 territory.</p>
+    <p class="hint">Inspect, edit, or delete any profile at <a href="/ui/entities">/ui/entities</a>.</p>
+    <p class="agent-cta"><a href="/ui/settings?label=entity-agent#tokens">Issue token for entity-aware agent &rarr;</a></p>
+  </section>
+</section>
+
+<script>
+  (function () {
+    document.querySelectorAll('section.integration pre').forEach(function (pre) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'copy-btn';
+      btn.textContent = 'Copy';
+      btn.addEventListener('click', function () {
+        var code = pre.querySelector('code');
+        var text = code ? code.innerText : pre.innerText;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(function () {
+            btn.textContent = 'Copied!';
+            setTimeout(function () { btn.textContent = 'Copy'; }, 1500);
+          }).catch(function () {
+            btn.textContent = 'Copy failed';
+            setTimeout(function () { btn.textContent = 'Copy'; }, 1500);
+          });
+        } else {
+          var ta = document.createElement('textarea');
+          ta.value = text;
+          document.body.appendChild(ta);
+          ta.select();
+          try { document.execCommand('copy'); btn.textContent = 'Copied!'; }
+          catch (e) { btn.textContent = 'Copy failed'; }
+          document.body.removeChild(ta);
+          setTimeout(function () { btn.textContent = 'Copy'; }, 1500);
+        }
+      });
+      pre.appendChild(btn);
+    });
+  })();
+</script>
+{% endblock %}

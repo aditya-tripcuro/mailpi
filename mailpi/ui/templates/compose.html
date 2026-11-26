@@ -1,0 +1,71 @@
+{# Compose modal stack (plan §2.5.4).
+   Included once per page that wants compose. The actual modal nodes are
+   created by compose.js as children of #compose-stack. The <template>
+   element below is the single source of modal markup. #}
+<div id="compose-stack" aria-live="polite"></div>
+
+<template id="compose-modal-template">
+  <section class="compose-modal" role="dialog" aria-label="Compose">
+    <header class="compose-header" data-drag-handle>
+      <span class="compose-title">New message</span>
+      <span class="compose-actions">
+        <button type="button" class="compose-btn compose-min" title="Minimize" aria-label="Minimize">_</button>
+        <button type="button" class="compose-btn compose-max" title="Maximize" aria-label="Maximize">[ ]</button>
+        <button type="button" class="compose-btn compose-close" title="Close" aria-label="Close">×</button>
+      </span>
+    </header>
+    <div class="compose-body">
+      <div class="compose-error" hidden></div>
+      <div class="compose-field">
+        <label class="compose-label">From</label>
+        <select class="compose-from" required></select>
+      </div>
+      <div class="compose-field">
+        <label class="compose-label">To</label>
+        <div class="compose-chip-input" data-field="to">
+          <span class="compose-chips"></span>
+          <input type="text" class="compose-chip-text" autocomplete="off" placeholder="email@…">
+        </div>
+        <button type="button" class="compose-cc-toggle btn-link">Cc Bcc</button>
+      </div>
+      <div class="compose-field compose-cc-row" hidden>
+        <label class="compose-label">Cc</label>
+        <div class="compose-chip-input" data-field="cc">
+          <span class="compose-chips"></span>
+          <input type="text" class="compose-chip-text" autocomplete="off">
+        </div>
+      </div>
+      <div class="compose-field compose-bcc-row" hidden>
+        <label class="compose-label">Bcc</label>
+        <div class="compose-chip-input" data-field="bcc">
+          <span class="compose-chips"></span>
+          <input type="text" class="compose-chip-text" autocomplete="off">
+        </div>
+      </div>
+      <div class="compose-field">
+        <input type="text" class="compose-subject" placeholder="Subject" autocomplete="off">
+      </div>
+      <textarea class="compose-textarea" placeholder="Compose your message…"></textarea>
+      <div class="compose-attachments" data-attachments>
+        <div class="compose-drop" tabindex="0" role="button" aria-label="Attach files">
+          <span class="compose-drop-icon" aria-hidden="true">&#x1F4CE;</span>
+          <span class="compose-drop-label">Drag files here or </span>
+          <button type="button" class="btn-link compose-browse">Browse</button>
+          <input type="file" class="compose-file-input" multiple hidden>
+        </div>
+        <div class="compose-chips-list" aria-live="polite"></div>
+        <div class="compose-attach-meta muted small">
+          <span class="compose-attach-total">0.0 / 25 MB</span>
+        </div>
+      </div>
+    </div>
+    <footer class="compose-footer">
+      <button type="button" class="btn-primary compose-send">Send</button>
+      <span class="compose-status muted small"></span>
+      <span class="compose-spacer"></span>
+      <button type="button" class="btn-link compose-discard">Discard</button>
+    </footer>
+  </section>
+</template>
+
+<div id="compose-toast" class="compose-toast" hidden role="status"></div>

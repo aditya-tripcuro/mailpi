@@ -1,0 +1,30 @@
+{% if envelopes %}
+  {% for envelope in envelopes %}
+    {% set is_last = loop.last %}
+    {% include "_envelope_row.html" %}
+  {% endfor %}
+  {% if has_more %}
+  <li class="env-load-more">
+    <button type="button"
+            class="btn-secondary btn-load-more"
+            hx-get="/ui/inbox/envelopes?account={{ account }}&folder={{ folder }}&page={{ next_page }}{% if q %}&q={{ q|urlencode }}{% endif %}{% if threaded %}&threaded=true{% endif %}"
+            hx-target="#envelope-list"
+            hx-swap="beforeend"
+            hx-on:htmx:after-request="this.closest('li').remove()">
+      Load older messages
+    </button>
+  </li>
+  {% endif %}
+{% elif page == 1 %}
+  {% if search_dropped and q %}
+  <li class="env-empty">
+    <p class="muted">This search can't be run against <strong>{{ folder or 'INBOX' }}</strong> directly.</p>
+    <p class="muted small">
+      Some operators only work in full-text <a href="/ui/search?q={{ q|urlencode }}">Search</a> —
+      try there, or use simpler terms here.
+    </p>
+  </li>
+  {% else %}
+  <li class="env-empty muted">No messages.</li>
+  {% endif %}
+{% endif %}

@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block title %}{{ message.subject or '(no subject)' }} — Mailpi{% endblock %}
+{% block content %}
+<section class="message-page">
+  <div class="message-page-back">
+    <a href="javascript:history.back()">← Back to search</a>
+  </div>
+  <article class="message-view">
+    <header class="msg-headers">
+      <h2 class="msg-subject">{{ message.subject or '(no subject)' }}</h2>
+      <dl class="msg-meta">
+        <dt>From</dt><dd>{{ message.from_display }}</dd>
+        <dt>To</dt><dd>{{ message.to_display }}</dd>
+        {% if message.cc_display %}<dt>Cc</dt><dd>{{ message.cc_display }}</dd>{% endif %}
+        <dt>Date</dt><dd>{{ message.date_display }}</dd>
+        {% if account or folder %}
+        <dt>Location</dt><dd class="muted small">{{ account }}{% if folder %} · {{ folder }}{% endif %}</dd>
+        {% endif %}
+      </dl>
+    </header>
+
+    {% if blocked_image_count and blocked_image_count > 0 %}
+    <div class="msg-image-notice" role="status">
+      <span class="msg-image-notice-text">
+        {{ blocked_image_count }} remote image{% if blocked_image_count != 1 %}s{% endif %}
+        hidden in this read-only view.
+      </span>
+    </div>
+    {% endif %}
+
+    <div class="msg-body-wrap">
+      <iframe class="msg-iframe"
+              sandbox="allow-same-origin"
+              referrerpolicy="no-referrer"
+              srcdoc="{{ srcdoc|e }}"
+              title="Message body"></iframe>
+    </div>
+
+    {% if attachments %}
+    <section class="attachments" aria-label="Attachments">
+      <h3 class="attachments-title">{{ attachments|length }} attachment{% if attachments|length != 1 %}s{% endif %}</h3>
+      <ul class="attachments-list">
+        {% for att in attachments %}
+        <li class="attachment-chip">
+          <span class="attachment-icon" aria-hidden="true">{{ att.icon }}</span>
+          <span class="attachment-meta">
+            <span class="attachment-name" title="{{ att.filename|e }}">{{ att.filename }}</span>
+            <span class="attachment-size">{{ att.size_human }}</span>
+          </span>
+        </li>
+        {% endfor %}
+      </ul>
+    </section>
+    {% endif %}
+  </article>
+</section>
+{% endblock %}

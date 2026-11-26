@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""mailpi-maintenance — daily storage upkeep (upgrade 5).
+
+Runs every retention trim (webhook deliveries, api audit, LLM spend keys,
+entity mentions, prune runs, compose-attachment staging), sweeps index
+orphans for mail the daily prune removed from disk, truncates the WAL, and
+evaluates the monthly VACUUM gate (runs only when fragmentation exceeds the
+threshold; see mailpi.maintenance.vacuum_now).
+
+Usage:
+    mailpi-maintenance              # one full pass (auto-VACUUM gate applies)
+    mailpi-maintenance --dry-run    # report what would be trimmed, delete nothing
+    mailpi-maintenance --vacuum     # force a VACUUM after the trims (gates on disk space only)
+    mailpi-maintenance --json       # machine-readable summary
+"""
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+_REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_REPO))
+
+# Probe a venv-only dependency BEFORE importing mailpi: a bare system python
+# imports the pure-python package fine, then fails deep inside at runtime.
+try:
+    import fastapi  # noqa: F401
+    from mailpi import maintenance
+except ModuleNotFoundError:
+    _venv_py = _REPO / ".venv" / "bin" / "python"
+    if _venv_py.exists() and not os.environ.get("_MAILPI_REEXEC"):
+        os.environ["_MAILPI_REEXEC"] = "1"
+        os.execv(str(_venv_py), [str(_venv_py), *sys.argv])
+    raise
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="mailpi-maintenance", description=__doc__)
+    ap.add_argument("--dry-run", action="store_true",
+                    help="report counts without deleting anything")
+    ap.add_argument("--vacuum", action="store_true",
+                    help="force a VACUUM after the trims (disk-space gate still applies)")
+    ap.add_argument("--json", action="store_true", help="emit the summary as JSON")
+    args = ap.parse_args()
+
+    if args.dry_run:
+        from mailpi import db
+        with db.get_conn() as conn:
+            preview = {
+                "webhook_deliveries_rows": conn.execute(
+                    "SELECT COUNT(*) FROM webhook_deliveries").fetchone()[0],
+                "api_audit_rows": conn.execute(
+                    "SELECT COUNT(*) FROM api_audit").fetchone()[0],
+                "llm_spend_keys": conn.execute(
+                    "SELECT COUNT(*) FROM settings WHERE key LIKE 'llm_spend_20%'"
+                ).fetchone()[0],
+                "entity_mentions_rows": conn.execute(
+                    "SELECT COUNT(*) FROM entity_mentions").fetchone()[0],
+                "prune_runs_rows": conn.execute(
+                    "SELECT COUNT(*) FROM prune_runs").fetchone()[0],
+                "db_fragmentation": round(maintenance.db_fragmentation(), 4),
+            }
+        if args.json:
+            print(json.dumps(preview, indent=2))
+        else:
+            for k, v in preview.items():
+                print(f"{k}: {v}")
+            print("(dry run — nothing deleted)")
+        return 0
+
+    summary = maintenance.run_all(vacuum=args.vacuum)
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        for k, v in summary.items():
+            if k == "vacuum" and isinstance(v, dict):
+                if v.get("vacuumed"):
+                    print(f"vacuum: completed in {v.get('elapsed_s')}s "
+                          f"(now {v.get('fragmentation'):.1%} fragmented)")
+                elif v:
+                    print(f"vacuum: skipped — {v.get('reason')}")
+            else:
+                print(f"{k}: {v}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

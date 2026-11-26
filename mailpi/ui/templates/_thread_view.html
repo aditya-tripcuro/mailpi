@@ -1,0 +1,54 @@
+{# Right-pane thread view. Latest message open + reader; older collapsed. #}
+<div id="right-pane-content" class="thread-view" data-thrid="{{ thrid }}">
+  <header class="thread-header">
+    <h2 class="msg-subject">{{ subject or '(no subject)' }}</h2>
+    <div class="thread-meta muted small">
+      {{ count }} message{{ '' if count == 1 else 's' }} in this thread
+      {% if thrid_kind == 'subject' %}
+        · <span class="thread-badge" title="Grouped by subject + participants (no Gmail thread id available)">subject-grouped</span>
+      {% endif %}
+    </div>
+  </header>
+
+  {% if older %}
+  <ol class="thread-older" aria-label="Older messages in thread">
+    {% for item in older %}
+      <li class="thread-item collapsed" data-message-id="{{ item.id }}">
+        <button type="button"
+                class="thread-item-strip"
+                hx-get="/ui/message/{{ item.id }}/body?account={{ account }}&folder={{ folder }}"
+                hx-target="closest .thread-item .thread-item-body"
+                hx-swap="innerHTML"
+                hx-trigger="click"
+                onclick="this.closest('.thread-item').classList.remove('collapsed'); this.closest('.thread-item').classList.add('expanded');">
+          <span class="thread-item-from">{{ item.from_name or item.from_addr or '(unknown)' }}</span>
+          <span class="thread-item-date muted small">{{ item.date_rel }}</span>
+          {% if item.snippet %}<span class="thread-item-snippet muted small">— {{ item.snippet }}</span>{% endif %}
+          <span class="thread-item-chevron" aria-hidden="true">↗</span>
+        </button>
+        <div class="thread-item-body"></div>
+      </li>
+    {% endfor %}
+  </ol>
+  {% endif %}
+
+  <article class="message-view thread-latest" data-message-id="{{ latest.message.id }}">
+    <header class="msg-headers">
+      <dl class="msg-meta">
+        <dt>From</dt><dd>{{ latest.message.from_display }}</dd>
+        <dt>To</dt><dd>{{ latest.message.to_display }}</dd>
+        {% if latest.message.cc_display %}<dt>Cc</dt><dd>{{ latest.message.cc_display }}</dd>{% endif %}
+        <dt>Date</dt><dd>{{ latest.message.date_display }}</dd>
+      </dl>
+    </header>
+
+    <div class="msg-body-wrap">
+      <iframe class="msg-iframe"
+              id="msg-frame-{{ latest.message.id }}"
+              sandbox="allow-same-origin"
+              referrerpolicy="no-referrer"
+              srcdoc="{{ latest.body_html }}"
+              title="Message body"></iframe>
+    </div>
+  </article>
+</div>

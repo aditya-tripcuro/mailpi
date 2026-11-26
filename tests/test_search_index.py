@@ -1,0 +1,311 @@
+"""Indexing + extraction + dedup + end-to-end search tests."""
+from email.message import EmailMessage
+
+import pytest
+
+from mailpi import search
+
+
+def _write_eml(dir_path, name, msg: EmailMessage) -> "object":
+    dir_path.mkdir(parents=True, exist_ok=True)
+    p = dir_path / name
+    p.write_bytes(msg.as_bytes())
+    return p
+
+
+def _mk(subject="Hi", frm="Amazon <a@amazon.com>", to="me@x.com",
+        body="hello world", msgid="<m1@x>", date="Sat, 02 May 2026 10:00:00 +0000",
+        html=None, cc=None):
+    m = EmailMessage()
+    m["Subject"] = subject
+    m["From"] = frm
+    m["To"] = to
+    if cc:
+        m["Cc"] = cc
+    if msgid:
+        m["Message-ID"] = msgid
+    m["Date"] = date
+    m.set_content(body)
+    if html:
+        m.add_alternative(html, subtype="html")
+    return m
+
+
+def test_extract_fields_basic():
+    fields = search.extract_index_fields(_mk(subject="Your invoice", body="payment receipt"))
+    assert fields["subject"] == "Your invoice"
+    assert "amazon" in fields["from_text"].lower()
+    assert "payment receipt" in fields["body"]
+    assert fields["date_ts"] and fields["date_ts"] > 0
+    assert fields["rfc822_id"] == "<m1@x>"
+
+
+def test_implausible_future_date_is_rejected():
+    # A spam/malformed Date far in the future must not set date_ts (it would
+    # otherwise pollute date sort/filter and the freshness signal).
+    fields = search.extract_index_fields(
+        _mk(date="Wed, 23 Sep 2611 15:52:10 +0000")
+    )
+    assert fields["date_ts"] is None
+    assert fields["date_iso"] is None
+
+
+def test_normal_date_still_parsed():
+    fields = search.extract_index_fields(_mk(date="Sat, 02 May 2026 10:00:00 +0000"))
+    assert fields["date_ts"] and fields["date_ts"] > 0
+
+
+def test_extract_includes_cc_in_to_text():
+    fields = search.extract_index_fields(_mk(to="a@x.com", cc="boss@x.com"))
+    assert "a@x.com" in fields["to_text"]
+    assert "boss@x.com" in fields["to_text"]
+
+
+def test_html_only_body_is_stripped_to_text(tmp_path):
+    m = EmailMessage()
+    m["Subject"] = "HTML mail"
+    m["From"] = "x@y.com"
+    m["Message-ID"] = "<h1@x>"
+    m["Date"] = "Sat, 02 May 2026 10:00:00 +0000"
+    # HTML-only: no plain part
+    m.set_content("<p>Big <b>refund</b> &amp; discount</p>", subtype="html")
+    fields = search.extract_index_fields(m)
+    assert "refund" in fields["body"]
+    assert "<b>" not in fields["body"]  # tags stripped
+    assert "&amp;" not in fields["body"]  # entities unescaped
+
+
+def test_body_is_capped(monkeypatch):
+    monkeypatch.setattr(search.config, "SEARCH_BODY_MAX_CHARS", 50)
+    fields = search.extract_index_fields(_mk(body="x" * 1000))
+    assert len(fields["body"]) <= 50
+
+
+def test_index_and_search_roundtrip(fresh_db, tmp_path):
+    p = _write_eml(tmp_path / "INBOX" / "cur", "1690000000.abc:2,S",
+                   _mk(subject="Your invoice", body="Please pay the flight booking now"))
+    conn = fresh_db.connect()
+    assert search.index_message(conn, "Work", "INBOX", "1690000000.abc", p)
+    conn.close()
+
+    res = search.search_messages("flight booking")
+    assert res["total"] == 1
+    hit = res["hits"][0]
+    assert hit["account"] == "Work"
+    assert hit["subject"] == "Your invoice"
+    assert "<mark>" in hit["snippet"]
+
+
+def test_dedup_same_message_id_across_folders(fresh_db, tmp_path):
+    """Same Gmail message in a label folder AND [Gmail]/All Mail → one row."""
+    msg = _mk(subject="Shared", body="unique-token-xyz", msgid="<dup@x>")
+    p1 = _write_eml(tmp_path / "INBOX" / "cur", "111.a:2,S", msg)
+    p2 = _write_eml(tmp_path / "[Gmail].All Mail" / "cur", "222.b:2,S", msg)
+    conn = fresh_db.connect()
+    search.index_message(conn, "Work", "INBOX", "111.a", p1)
+    search.index_message(conn, "Work", "[Gmail].All Mail", "222.b", p2)
+    conn.close()
+
+    res = search.search_messages("unique-token-xyz")
+    assert res["total"] == 1  # collapsed by Message-ID
+
+
+def test_missing_message_id_falls_back_to_maildir_key(fresh_db, tmp_path):
+    m1 = _mk(subject="A", body="alpha-token", msgid=None)
+    m2 = _mk(subject="B", body="alpha-token", msgid=None)
+    p1 = _write_eml(tmp_path / "INBOX" / "cur", "k1.a:2,S", m1)
+    p2 = _write_eml(tmp_path / "INBOX" / "cur", "k2.b:2,S", m2)
+    conn = fresh_db.connect()
+    search.index_message(conn, "Work", "INBOX", "k1.a", p1)
+    search.index_message(conn, "Work", "INBOX", "k2.b", p2)
+    conn.close()
+    # No Message-ID → keyed by distinct maildir keys → two separate rows.
+    res = search.search_messages("alpha-token")
+    assert res["total"] == 2
+
+
+def test_account_filter_applied(fresh_db, tmp_path):
+    p = _write_eml(tmp_path / "INBOX" / "cur", "1.a:2,S", _mk(body="scoped-term", msgid="<s@x>"))
+    conn = fresh_db.connect()
+    search.index_message(conn, "Work", "INBOX", "1.a", p)
+    conn.close()
+    assert search.search_messages("scoped-term", account="Work")["total"] == 1
+    assert search.search_messages("scoped-term", account="Acme")["total"] == 0
+
+
+def test_date_filter_applied(fresh_db, tmp_path):
+    old = _mk(body="datefilter-term", msgid="<o@x>", date="Wed, 01 Jan 2025 10:00:00 +0000")
+    p = _write_eml(tmp_path / "INBOX" / "cur", "1.a:2,S", old)
+    conn = fresh_db.connect()
+    search.index_message(conn, "Work", "INBOX", "1.a", p)
+    conn.close()
+    assert search.search_messages("datefilter-term", after="2026-01-01")["total"] == 0
+    assert search.search_messages("datefilter-term", before="2026-01-01")["total"] == 1
+
+
+def test_filter_only_query_lists_newest_first(fresh_db, tmp_path):
+    for i, d in enumerate(["Wed, 01 Jan 2025 10:00:00 +0000",
+                           "Fri, 02 May 2026 10:00:00 +0000"]):
+        m = _mk(subject=f"msg{i}", body=f"b{i}", msgid=f"<n{i}@x>", date=d)
+        p = _write_eml(tmp_path / "INBOX" / "cur", f"{i}.a:2,S", m)
+        conn = fresh_db.connect()
+        search.index_message(conn, "Work", "INBOX", f"{i}.a", p)
+        conn.close()
+    # Query has only a filter, no free text → meta listing, newest first.
+    res = search.search_messages("account:Work")
+    assert res["total"] == 2
+    assert res["hits"][0]["subject"] == "msg1"  # the 2026 message
+
+
+def test_incremental_watermark_skips_unchanged(fresh_db, tmp_path, monkeypatch):
+    """The incremental driver only re-reads files newer than the folder
+    watermark, so a second pass over unchanged mail indexes nothing new."""
+    import os
+
+    root = tmp_path / "Mail"
+    monkeypatch.setattr(search.maildir, "MAILDIR_ROOT", root)
+    inbox_cur = root / "Acct" / "INBOX" / "cur"
+    p1 = _write_eml(inbox_cur, "1.a:2,S", _mk(subject="one", body="term-one", msgid="<i1@x>"))
+    os.utime(p1, (1_700_000_000, 1_700_000_000))
+
+    r1 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
+    assert r1["indexed"] == 1
+
+    # Second pass: nothing newer than the watermark → no work.
+    r2 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
+    assert r2["indexed"] == 0
+
+    # A newly-delivered message (newer mtime) IS picked up.
+    p2 = _write_eml(inbox_cur, "2.b:2,S", _mk(subject="two", body="term-two", msgid="<i2@x>"))
+    os.utime(p2, (1_800_000_000, 1_800_000_000))
+    r3 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
+    assert r3["indexed"] == 1
+    assert search.search_messages("term-two")["total"] == 1
+
+
+def test_capped_run_does_not_skip_unprocessed_files(fresh_db, tmp_path, monkeypatch):
+    """A max_files-capped incremental run that stops mid-folder must not
+    advance the watermark past files it never processed — follow-up runs have
+    to pick up the remainder (regression: the watermark used to jump to the
+    max mtime seen in arbitrary iterdir() order, permanently skipping every
+    older-mtime file left in the batch)."""
+    import os
+
+    root = tmp_path / "Mail"
+    monkeypatch.setattr(search.maildir, "MAILDIR_ROOT", root)
+    inbox_cur = root / "Acct" / "INBOX" / "cur"
+    n = 7
+    for i in range(n):
+        p = _write_eml(inbox_cur, f"{i}.a:2,S",
+                       _mk(subject=f"m{i}", body=f"capterm-{i}", msgid=f"<cap{i}@x>"))
+        os.utime(p, (1_700_000_000 + i, 1_700_000_000 + i))
+
+    # Three capped runs of 3: every message must end up indexed exactly once.
+    total = 0
+    for _ in range(3):
+        total += search._index_folders(
+            ["Acct"], since_watermark=True, max_files=3)["indexed"]
+    assert total == n
+    for i in range(n):
+        assert search.search_messages(f"capterm-{i}")["total"] == 1, f"m{i} missing"
+
+    # And the watermark is fully caught up: a further run does nothing.
+    r = search._index_folders(["Acct"], since_watermark=True, max_files=3)
+    assert r["indexed"] == 0
+
+
+def test_capped_run_mtime_ties_at_boundary_not_lost(fresh_db, tmp_path, monkeypatch):
+    """If the cap cuts between two files sharing one mtime, the unprocessed
+    twin must stay above the watermark and be indexed by the next run."""
+    import os
+
+    root = tmp_path / "Mail"
+    monkeypatch.setattr(search.maildir, "MAILDIR_ROOT", root)
+    inbox_cur = root / "Acct" / "INBOX" / "cur"
+    for i in range(4):
+        p = _write_eml(inbox_cur, f"{i}.a:2,S",
+                       _mk(subject=f"t{i}", body=f"tieterm-{i}", msgid=f"<tie{i}@x>"))
+        # files 1 and 2 share an mtime; a cap of 2 cuts between them
+        mt = 1_700_000_000 + min(i, 2)
+        os.utime(p, (mt, mt))
+
+    total = 0
+    for _ in range(4):
+        total += search._index_folders(
+            ["Acct"], since_watermark=True, max_files=2)["indexed"]
+    assert total >= 4  # ties may be re-upserted, but nothing may be lost
+    for i in range(4):
+        assert search.search_messages(f"tieterm-{i}")["total"] == 1, f"t{i} missing"
+
+
+def test_reindex_same_key_updates_not_duplicates(fresh_db, tmp_path):
+    p = _write_eml(tmp_path / "INBOX" / "cur", "1.a:2,S",
+                   _mk(subject="v1", body="body-token", msgid="<r@x>"))
+    conn = fresh_db.connect()
+    search.index_message(conn, "Work", "INBOX", "1.a", p)
+    # rewrite with new subject, same Message-ID, reindex
+    p.write_bytes(_mk(subject="v2", body="body-token", msgid="<r@x>").as_bytes())
+    search.index_message(conn, "Work", "INBOX", "1.a", p)
+    conn.close()
+    res = search.search_messages("body-token")
+    assert res["total"] == 1
+    assert res["hits"][0]["subject"] == "v2"
+
+
+def test_db_busy_mid_folder_defers_instead_of_skipping(fresh_db, tmp_path, monkeypatch):
+    """A transient 'database is locked' while indexing must not advance the
+    watermark past the failed file (regression: after a post-sync write burst,
+    locked messages were logged, skipped, and never indexed)."""
+    import os
+    import sqlite3
+
+    root = tmp_path / "Mail"
+    monkeypatch.setattr(search.maildir, "MAILDIR_ROOT", root)
+    inbox_cur = root / "Acct" / "INBOX" / "cur"
+    for i in range(5):
+        p = _write_eml(inbox_cur, f"{i}.a:2,S",
+                       _mk(subject=f"b{i}", body=f"busyterm-{i}", msgid=f"<busy{i}@x>"))
+        os.utime(p, (1_700_000_000 + i, 1_700_000_000 + i))
+
+    real_extract = search.extract_index_fields
+    calls = {"n": 0}
+
+    def flaky_extract(msg):
+        calls["n"] += 1
+        if calls["n"] == 3:  # third file hits a locked DB
+            raise sqlite3.OperationalError("database is locked")
+        return real_extract(msg)
+
+    monkeypatch.setattr(search, "extract_index_fields", flaky_extract)
+    r1 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
+    assert r1["indexed"] == 2
+
+    monkeypatch.setattr(search, "extract_index_fields", real_extract)
+    r2 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
+    assert r2["indexed"] == 3
+    for i in range(5):
+        assert search.search_messages(f"busyterm-{i}")["total"] == 1, f"b{i} missing"
+
+
+def test_malformed_message_still_skipped_not_retried_forever(fresh_db, tmp_path, monkeypatch):
+    """Non-transient per-message failures keep the old skip semantics."""
+    import os
+
+    root = tmp_path / "Mail"
+    monkeypatch.setattr(search.maildir, "MAILDIR_ROOT", root)
+    inbox_cur = root / "Acct" / "INBOX" / "cur"
+    for i in range(3):
+        p = _write_eml(inbox_cur, f"{i}.a:2,S",
+                       _mk(subject=f"s{i}", body=f"skipterm-{i}", msgid=f"<skip{i}@x>"))
+        os.utime(p, (1_700_000_000 + i, 1_700_000_000 + i))
+
+    real_extract = search.extract_index_fields
+
+    def bad_second(msg):
+        if "skipterm-1" in msg.get_body().get_content():
+            raise ValueError("malformed")
+        return real_extract(msg)
+
+    monkeypatch.setattr(search, "extract_index_fields", bad_second)
+    assert search._index_folders(["Acct"], since_watermark=True, max_files=None)["indexed"] == 2
+    assert search._index_folders(["Acct"], since_watermark=True, max_files=None)["indexed"] == 0

@@ -1,0 +1,57 @@
+{% set is_alias = account.alias_of is not none and account.alias_of != "" %}
+{% set status = account.status or "pending" %}
+{% if status == "ok" %}
+  {% set status_class = "ok" %}{% set status_label = "ok" %}{% set status_dot = "&#9679;" %}
+{% elif status == "syncing" %}
+  {% set status_class = "syncing" %}{% set status_label = "syncing" %}{% set status_dot = "&#9679;" %}
+{% elif status == "pending" %}
+  {% set status_class = "pending" %}{% set status_label = "pending" %}{% set status_dot = "&#9679;" %}
+{% elif status.startswith("error") %}
+  {% set status_class = "error" %}{% set status_label = status %}{% set status_dot = "&#9679;" %}
+{% else %}
+  {% set status_class = "pending" %}{% set status_label = status %}{% set status_dot = "&#9679;" %}
+{% endif %}
+<tr id="account-row-{{ account.name }}" class="account-row{% if is_alias %} alias-row{% endif %}">
+  <td class="cell-name">
+    {% if is_alias %}<span class="alias-arrow" aria-hidden="true">&#8627;</span>{% endif %}
+    {{ account.name }}
+    {% if is_alias %}<span class="alias-tag" title="Send-as alias for {{ account.alias_of }}">alias</span>{% endif %}
+  </td>
+  <td class="cell-email">{{ account.email }}</td>
+  <td class="cell-default">
+    {% if is_alias %}
+      <span class="muted small">&mdash;</span>
+    {% elif account.is_default %}
+      <span class="badge default" title="Default account">&#9679; default</span>
+    {% else %}
+      <button type="button"
+              class="btn-link"
+              title="Make default"
+              hx-post="/ui/accounts/{{ account.name }}/default"
+              hx-target="#accounts-tbody"
+              hx-swap="innerHTML"
+              hx-select="#accounts-tbody > *">
+        make default
+      </button>
+    {% endif %}
+  </td>
+  <td class="cell-status">
+    <span class="status-pill status-{{ status_class }}" title="{{ status_label }}">{{ status_dot|safe }} {{ status_label }}</span>
+    {% if is_alias %}<span class="muted small"> &middot; alias</span>{% endif %}
+  </td>
+  <td class="cell-actions">
+    <button type="button"
+            class="btn-icon"
+            title="Edit"
+            hx-get="/ui/accounts/{{ account.name }}/edit"
+            hx-target="#account-form-slot"
+            hx-swap="innerHTML">&#9881;</button>
+    <button type="button"
+            class="btn-icon btn-danger"
+            title="Delete"
+            hx-post="/ui/accounts/{{ account.name }}/delete"
+            hx-target="#account-row-{{ account.name }}"
+            hx-swap="outerHTML"
+            hx-confirm="Delete account {{ account.name }}?{% if not is_alias %} This removes its mbsync/himalaya config and stored password (and any aliases under it).{% else %} This removes the alias config.{% endif %}">&#10005;</button>
+  </td>
+</tr>

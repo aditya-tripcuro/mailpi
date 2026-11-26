@@ -1,0 +1,178 @@
+{% extends "base.html" %}
+{% block title %}{{ entity.canonical_name }} — Mailpi{% endblock %}
+
+{% macro render_value(v) %}
+  {% if v is mapping %}
+    <table class="kv-nested">
+      <tbody>
+        {% for k, sub in v.items() %}
+        <tr>
+          <th>{{ k }}</th>
+          <td>{{ render_value(sub) }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% elif v is iterable and v is not string %}
+    <ul class="kv-list">
+      {% for item in v %}<li>{{ render_value(item) }}</li>{% endfor %}
+    </ul>
+  {% else %}
+    <span class="kv-scalar">{{ v }}</span>
+  {% endif %}
+{% endmacro %}
+
+{% block content %}
+<section class="page entity-detail-page">
+  <header class="page-header entity-header">
+    <div class="entity-header-left">
+      <span class="kind-chip kind-{{ entity.kind }}">{{ entity.kind }}</span>
+      <h1>{{ entity.canonical_name }}</h1>
+      <span class="confidence-pill {% if entity.confidence_low %}confidence-low{% endif %}"
+            title="Confidence">{{ '%.2f'|format(entity.confidence) }}</span>
+    </div>
+    <div class="entity-header-meta muted small">
+      created {{ entity.created_rel }} &middot; updated {{ entity.updated_rel }}
+    </div>
+    <div class="entity-header-actions">
+      <a href="/ui/entities" class="btn-link">&larr; back to entities</a>
+    </div>
+  </header>
+
+  <section class="entity-section">
+    <h2>Structured fields</h2>
+    {% if entity.data %}
+    <dl class="entity-fields">
+      {% for key, value in entity.data.items() %}
+      <div class="entity-field">
+        <dt>{{ key }}</dt>
+        <dd>{{ render_value(value) }}</dd>
+      </div>
+      {% endfor %}
+    </dl>
+    {% else %}
+    <p class="muted">No structured fields yet.</p>
+    {% endif %}
+    <details class="entity-edit-field">
+      <summary>Edit a top-level field</summary>
+      <form method="post" action="/ui/entities/{{ entity.canonical_name }}/fields" class="entity-field-form">
+        <label>
+          <span>Key</span>
+          <input type="text" name="key" required>
+        </label>
+        <label>
+          <span>Value (JSON or raw text)</span>
+          <input type="text" name="value">
+        </label>
+        <button type="submit" class="btn-primary">Save</button>
+      </form>
+    </details>
+  </section>
+
+  <section class="entity-section" id="aliases-section">
+    <h2>Aliases</h2>
+    <div class="alias-chips" id="alias-chips">
+      {% for alias in entity.aliases %}
+        <span class="alias-chip" data-alias="{{ alias }}">{{ alias }}<button type="button" class="alias-chip-x"
+            hx-post="/ui/entities/{{ entity.canonical_name }}/aliases/{{ alias }}/delete"
+            hx-target="closest .alias-chip" hx-swap="outerHTML"
+            aria-label="Remove alias">&times;</button></span>
+      {% else %}
+        <span class="muted small">No aliases.</span>
+      {% endfor %}
+    </div>
+    <form class="alias-add-form"
+          hx-post="/ui/entities/{{ entity.canonical_name }}/aliases"
+          hx-target="#alias-chips"
+          hx-swap="beforeend"
+          hx-on:htmx:after-request="this.reset()">
+      <input type="text" name="alias" placeholder="Add alias…" required>
+      <button type="submit" class="btn-secondary">Add</button>
+    </form>
+  </section>
+
+  <section class="entity-section">
+    <h2>Free notes</h2>
+    <form id="entity-notes-form" data-entity="{{ entity.canonical_name }}">
+      <textarea id="entity-notes" name="free_notes" rows="8" class="entity-notes-textarea">{{ entity.free_notes or '' }}</textarea>
+    </form>
+    <div class="entity-notes-status" id="entity-notes-status"></div>
+  </section>
+
+  <section class="entity-section">
+    <h2>Source messages</h2>
+    {% if mentions %}
+    <ul class="mention-list">
+      {% for m in mentions %}
+      <li class="mention-row envelope-like">
+        {% if m.role %}<span class="mention-role">{{ m.role }}</span>{% endif %}
+        <span class="env-subject">
+          <a href="/ui/inbox?account={{ m.account }}&folder={{ m.folder or 'INBOX' }}&open={{ m.message_id }}">
+            {{ m.subject or '(no subject)' }}
+          </a>
+        </span>
+        <span class="env-meta muted small">
+          {{ m.account }} / {{ m.folder or 'INBOX' }}
+          &middot;
+          {{ m.date_iso or m.added_at }}
+        </span>
+      </li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="muted">No source messages linked.</p>
+    {% endif %}
+  </section>
+
+  <section class="entity-section entity-merge-section">
+    <h2>Merge with another entity</h2>
+    <form method="post" action="/ui/entities/merge" class="entity-merge-form"
+          onsubmit="return confirm('Merge ' + this.elements['from'].value + ' into ' + this.elements['into'].value + '? This deletes the source entity.');">
+      <input type="hidden" name="from" value="{{ entity.canonical_name }}">
+      <label>
+        <span>Merge into (canonical name)</span>
+        <input type="text" name="into" placeholder="Other entity canonical name" required>
+      </label>
+      <button type="submit" class="btn-secondary">Merge</button>
+    </form>
+  </section>
+
+  <section class="entity-section entity-danger-zone">
+    <h2>Danger zone</h2>
+    <form method="post" action="/ui/entities/{{ entity.canonical_name }}/delete"
+          onsubmit="return confirm('Delete entity {{ entity.canonical_name }}? This cannot be undone.');">
+      <button type="submit" class="btn-danger-outline">Delete entity</button>
+    </form>
+  </section>
+</section>
+
+<script>
+  // Autosave free_notes on blur + debounced typing (8s). Replicates the
+  // compose.js pattern locally so this page doesn't depend on compose.js.
+  (function () {
+    var form = document.getElementById('entity-notes-form');
+    if (!form) return;
+    var ta = document.getElementById('entity-notes');
+    var status = document.getElementById('entity-notes-status');
+    var name = form.getAttribute('data-entity');
+    var url = '/ui/entities/' + encodeURIComponent(name) + '/notes';
+    var timer = null;
+    function save() {
+      var body = new FormData();
+      body.append('free_notes', ta.value);
+      fetch(url, { method: 'POST', body: body, credentials: 'same-origin' })
+        .then(function (r) { return r.text(); })
+        .then(function (html) { if (status) status.innerHTML = html; })
+        .catch(function () { if (status) status.textContent = 'save failed'; });
+    }
+    ta.addEventListener('input', function () {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(save, 8000);
+    });
+    ta.addEventListener('blur', function () {
+      if (timer) clearTimeout(timer);
+      save();
+    });
+  })();
+</script>
+{% endblock %}

@@ -1,0 +1,404 @@
+{% extends "base.html" %}
+{% block title %}Settings — Mailpi{% endblock %}
+{% block content %}
+<section class="page settings-page">
+  <header class="page-header">
+    <h1>Settings</h1>
+    <p class="subtitle">Account password, API tokens, and Tailscale Funnel.</p>
+  </header>
+
+  <nav class="settings-toc">
+    <a href="#password">Change password</a>
+    <a href="#tokens">API tokens</a>
+    <a href="#senders">Blocked image senders</a>
+    <a href="#funnel">Tailscale Funnel</a>
+  </nav>
+
+  <!-- ============== Password ============== -->
+  <section id="password" class="settings-card">
+    <h2>Change UI password</h2>
+    <p class="muted small">Used to log into this web UI. Minimum 8 characters; cannot be the seeded default.</p>
+
+    {% if password_error %}
+      <div class="error">{{ password_error }}</div>
+    {% endif %}
+    {% if password_success %}
+      <div class="success">Password updated.</div>
+    {% endif %}
+
+    <form method="post" action="/ui/settings/password" class="settings-form">
+      <label>Current password
+        <input type="password" name="old_password" required autocomplete="current-password">
+      </label>
+      <label>New password
+        <input type="password" name="new_password" required minlength="8" autocomplete="new-password">
+      </label>
+      <label>Confirm new password
+        <input type="password" name="confirm_password" required minlength="8" autocomplete="new-password">
+      </label>
+      <div class="form-actions">
+        <button type="submit" class="btn-primary">Update password</button>
+      </div>
+    </form>
+  </section>
+
+  <!-- ============== Tokens ============== -->
+  <section id="tokens" class="settings-card">
+    <h2>API tokens</h2>
+    <p class="muted small">Bearer tokens for non-MCP agents (cron, OpenClaw, Ollama scripts, mobile shortcuts). Each token has a scope: <code>read</code> or <code>write</code>.</p>
+
+    <div id="token-plaintext-banner" style="display:none">
+      <div class="warning-banner">
+        <strong>Copy this now &mdash; you won't see it again.</strong>
+        <pre id="token-plaintext-pre"><code></code></pre>
+        <button type="button" class="btn-secondary" onclick="copyPlaintextToken()">Copy</button>
+        <button type="button" class="btn-link" onclick="hidePlaintextBanner()">Dismiss</button>
+      </div>
+    </div>
+
+    {% if token_error %}
+      <div class="error">{{ token_error }}</div>
+    {% endif %}
+
+    <form
+      class="token-form"
+      hx-post="/ui/settings/tokens"
+      hx-target="#tokens-tbody"
+      hx-swap="afterbegin"
+      hx-on:htmx:after-request="this.reset()">
+      <label>Label
+        <input type="text" name="label" required value="{{ prefill_label or '' }}" placeholder="e.g. clawdbot-hourly">
+      </label>
+      <label>Scope
+        <select name="scope" required>
+          <option value="read">read (list/read only)</option>
+          <option value="write">write (send, draft, flag, move)</option>
+        </select>
+      </label>
+      <label>Expires
+        <input type="number" name="expires_days" min="0" step="1" placeholder="days — blank = never">
+      </label>
+      <label>Note
+        <input type="text" name="note" placeholder="optional — agent / purpose">
+      </label>
+      <div class="form-actions">
+        <button type="submit" class="btn-primary">Issue token</button>
+      </div>
+    </form>
+
+    <table class="accounts-table tokens-table">
+      <thead>
+        <tr>
+          <th>Label</th>
+          <th>Scope</th>
+          <th>Note</th>
+          <th>Created</th>
+          <th>Last used</th>
+          <th>Expires</th>
+          <th class="actions-col">Actions</th>
+        </tr>
+      </thead>
+      <tbody id="tokens-tbody">
+        {% for token in tokens %}
+          {% include "_token_row.html" %}
+        {% else %}
+          <tr id="tokens-empty"><td colspan="7" class="muted">No tokens yet. Issue one above to give an agent API access.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+{% if webhooks is defined %}
+  <!-- ============== Webhooks ============== -->
+  <section id="webhooks" class="settings-card">
+    <h2>Webhooks</h2>
+    <p class="muted small">Push a signed JSON event to any service when new INBOX mail arrives. Each subscriber gets an HMAC secret; the body is signed with <code>X-Mailpi-Signature</code>. Plain <code>http://</code> is allowed only to loopback / private / tailnet hosts.</p>
+
+    <div id="webhook-secret-banner" style="display:none">
+      <div class="warning-banner">
+        <strong>Copy this signing secret now &mdash; you won't see it again.</strong>
+        <pre id="webhook-secret-pre"><code></code></pre>
+        <button type="button" class="btn-secondary" onclick="copyWebhookSecret()">Copy</button>
+        <button type="button" class="btn-link" onclick="hideWebhookSecret()">Dismiss</button>
+        <p id="webhook-seeded-note" class="muted small"></p>
+      </div>
+    </div>
+
+    <form
+      class="token-form"
+      hx-post="/ui/settings/webhooks"
+      hx-target="#webhooks-tbody"
+      hx-swap="afterbegin"
+      hx-on:htmx:after-request="this.reset()">
+      <label>Callback URL
+        <input type="text" name="url" required placeholder="https://… or http://127.0.0.1:…">
+      </label>
+      <label>Label
+        <input type="text" name="label" placeholder="optional — e.g. hermes">
+      </label>
+      <label class="checkbox">
+        <input type="checkbox" name="encrypt" value="1">
+        <span>Encrypt payloads (Fernet)</span>
+      </label>
+      <div class="form-actions">
+        <button type="submit" class="btn-primary">Add subscriber</button>
+      </div>
+    </form>
+
+    {% if webhook_stats %}
+      <p class="muted small">Deliveries:
+        {% for st, n in webhook_stats.items() %}<code>{{ st }}={{ n }}</code> {% endfor %}
+      </p>
+    {% endif %}
+
+    <table class="accounts-table tokens-table">
+      <thead>
+        <tr>
+          <th>Label</th>
+          <th>URL</th>
+          <th>Events</th>
+          <th>Created</th>
+          <th class="actions-col">Actions</th>
+        </tr>
+      </thead>
+      <tbody id="webhooks-tbody">
+        {% for sub in webhooks %}
+          {% include "_webhook_row.html" %}
+        {% else %}
+          <tr id="webhooks-empty"><td colspan="5" class="muted">No webhook subscribers. Add one to push new-mail events.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <script>
+    function copyWebhookSecret() {
+      var c = document.querySelector('#webhook-secret-pre code');
+      if (c) navigator.clipboard.writeText(c.textContent || '');
+    }
+    function hideWebhookSecret() {
+      document.getElementById('webhook-secret-banner').style.display = 'none';
+    }
+    document.body.addEventListener('mailpi-webhook-created', function (evt) {
+      var d = evt.detail || {};
+      var c = document.querySelector('#webhook-secret-pre code');
+      if (c) c.textContent = 'HMAC secret: ' + (d.secret || '') +
+        (d.enc_key ? '\nFernet key:  ' + d.enc_key : '');
+      var note = document.getElementById('webhook-seeded-note');
+      if (note) note.textContent = 'Seeded ' + (d.seeded || 0) +
+        ' existing message(s) as already-handled — only new mail is delivered.';
+      document.getElementById('webhook-secret-banner').style.display = '';
+      var empty = document.getElementById('webhooks-empty');
+      if (empty) empty.remove();
+    });
+  </script>
+{% endif %}
+
+  <!-- ============== Blocked image senders ============== -->
+  <section id="senders" class="settings-card">
+    <h2>Blocked image senders</h2>
+    <p class="muted small">Mailpi loads images by default. Addresses on this list have remote images suppressed.</p>
+    <p><a href="/ui/senders" class="btn-secondary">Manage blocked senders →</a></p>
+  </section>
+
+  <!-- ============== Cache stats ============== -->
+  {% if cache_stats is defined %}
+  <section class="settings-card">
+    <h2>Render cache</h2>
+    <p class="muted small">Rendered email bodies are cached to make repeat opens instant. Cleanup is automatic; no manual action needed.</p>
+    <p><strong>{{ cache_stats.rows }}</strong> rows, <strong>{{ (cache_stats.bytes / 1024 / 1024)|round(1) }} MB</strong></p>
+  </section>
+  {% endif %}
+
+  <!-- ============== Tailscale Funnel ============== -->
+  <section id="funnel" class="settings-card">
+    <h2>Tailscale Funnel</h2>
+    <p class="muted small">When ON, this UI is reachable from the public internet (HTTPS, Tailscale-managed cert) without needing a tailnet on the client. When OFF, only tailnet-connected devices can reach it.</p>
+
+    <div class="funnel-status">
+      Current: <strong>{{ funnel_status }}</strong>
+    </div>
+
+    <form class="funnel-form">
+      <label class="checkbox">
+        <input type="checkbox" {% if funnel_status == 'on' %}checked{% endif %} disabled>
+        Funnel enabled on port 8443
+      </label>
+      <button type="button" class="btn-primary" disabled title="Funnel toggle requires sudo; run the snippet on the Pi manually for now.">
+        Apply (no-op)
+      </button>
+    </form>
+
+    <p class="muted small">
+      <strong>Why disabled?</strong> Toggling Funnel requires <code>sudo tailscale funnel</code>, and giving a Python web app passwordless sudo to the Tailscale CLI is a security smell. For v1, run this on the Pi yourself:
+    </p>
+    <pre><code># Enable Funnel for the web UI
+sudo tailscale funnel 8443 on
+
+# Disable
+sudo tailscale funnel 8443 off
+
+# Check status
+tailscale funnel status</code></pre>
+    <p class="muted small">TODO: when we want this in-app, add a tiny privileged helper (systemd-run + Polkit) that the web app calls; the helper alone gets the sudo carve-out.</p>
+  </section>
+
+  <section class="settings-section" id="categories">
+    <h2>Categories</h2>
+    <p class="muted small">Used by the rules engine and the LLM classifier. Shown as a sidebar filter on the inbox.</p>
+    <table class="settings-table">
+      <thead><tr><th>Name</th><th>Display</th><th>Color</th><th>Sort</th><th></th></tr></thead>
+      <tbody>
+        {% for c in categories %}
+          <tr>
+            <td><code>{{ c.name }}</code></td>
+            <td>{{ c.display }}</td>
+            <td><span class="cat-dot" style="background:{{ c.color }}"></span> <code>{{ c.color }}</code></td>
+            <td>{{ c.sort_order }}</td>
+            <td>
+              <form method="post" action="/ui/settings/categories/{{ c.name }}/delete" style="display:inline">
+                <button type="submit" class="btn-link" onclick="return confirm('Delete category {{ c.name }}? Rules and message tags pointing at it will be removed.')">delete</button>
+              </form>
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <form method="post" action="/ui/settings/categories" class="settings-inline-form">
+      <input type="text" name="name" placeholder="slug, e.g. invoices" required pattern="[a-z0-9_-]+">
+      <input type="text" name="display" placeholder="Display name">
+      <input type="text" name="color" placeholder="#888" value="#888">
+      <input type="number" name="sort_order" placeholder="sort" value="100" min="0" max="999" style="width:5rem">
+      <button type="submit" class="btn-primary">Add</button>
+    </form>
+  </section>
+
+  <section class="settings-section" id="rules">
+    <h2>Classification rules</h2>
+    <p class="muted small">First matching enabled rule wins. Patterns use SQL <code>LIKE</code> syntax: <code>%</code> = any, <code>_</code> = one char. Case-insensitive.</p>
+    <table class="settings-table">
+      <thead><tr><th>Priority</th><th>Sender</th><th>Subject</th><th>→ Category</th><th>Enabled</th><th></th></tr></thead>
+      <tbody>
+        {% for r in rules %}
+          <tr>
+            <td>{{ r.priority }}</td>
+            <td><code>{{ r.sender_pattern or '—' }}</code></td>
+            <td><code>{{ r.subject_pattern or '—' }}</code></td>
+            <td>{{ r.category }}</td>
+            <td>{{ 'yes' if r.enabled else 'no' }}</td>
+            <td>
+              <form method="post" action="/ui/settings/rules/{{ r.id }}/delete" style="display:inline">
+                <button type="submit" class="btn-link">delete</button>
+              </form>
+            </td>
+          </tr>
+        {% endfor %}
+        {% if not rules %}
+          <tr><td colspan="6" class="muted small">No rules yet.</td></tr>
+        {% endif %}
+      </tbody>
+    </table>
+    <form method="post" action="/ui/settings/rules" class="settings-inline-form">
+      <input type="number" name="priority" value="100" min="0" max="999" style="width:5rem" title="lower = runs first">
+      <input type="text" name="sender_pattern" placeholder="sender LIKE, e.g. %@booking.com">
+      <input type="text" name="subject_pattern" placeholder="subject LIKE">
+      <select name="category" required>
+        <option value="">— category —</option>
+        {% for c in categories %}<option value="{{ c.name }}">{{ c.display }}</option>{% endfor %}
+      </select>
+      <label class="checkbox"><input type="checkbox" name="enabled" value="1" checked> enabled</label>
+      <button type="submit" class="btn-primary">Add rule</button>
+    </form>
+  </section>
+
+  <section class="settings-section" id="classifier">
+    <h2>Classifier engine</h2>
+    <p class="muted small">LLM fallback used only when no rule matches. Today's spend: <code>${{ llm_cfg.spend_today }}</code> / budget <code>${{ llm_cfg.budget }}</code>.</p>
+    <form method="post" action="/ui/settings/llm" class="settings-form-grid">
+      <label>
+        <span>Provider</span>
+        <select name="provider">
+          {% for p in llm_providers %}
+            <option value="{{ p }}" {% if llm_cfg.provider == p %}selected{% endif %}>{{ p }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>
+        <span>Model</span>
+        <input type="text" name="model" value="{{ llm_cfg.model }}"
+               placeholder="e.g. claude-haiku-4-5 / deepseek-chat / gpt-4o-mini">
+      </label>
+      <label>
+        <span>Endpoint (override)</span>
+        <input type="text" name="endpoint" value="{{ llm_cfg.endpoint }}"
+               placeholder="required for lmstudio/ollama/hermes, optional otherwise">
+      </label>
+      <label>
+        <span>API key</span>
+        <input type="password" name="api_key" autocomplete="new-password"
+               placeholder="{% if llm_cfg.has_api_key %}•••• (saved — submit to change){% else %}(none){% endif %}">
+      </label>
+      <label class="checkbox">
+        <input type="checkbox" name="clear_api_key" value="1">
+        <span>Clear stored API key</span>
+      </label>
+      <label>
+        <span>Daily budget (USD)</span>
+        <input type="number" step="0.01" min="0" name="budget" value="{{ llm_cfg.budget }}">
+      </label>
+      <div class="form-actions">
+        <button type="submit" class="btn-primary">Save classifier settings</button>
+      </div>
+    </form>
+    <form hx-post="/ui/settings/llm/test" hx-target="#llm-test-result"
+          hx-swap="innerHTML" style="margin-top:.5rem">
+      <button type="submit" class="btn-secondary">Test saved connection</button>
+      <span id="llm-test-result" class="small"></span>
+    </form>
+    <p class="muted small">Powers rule-fallback categorisation, sender
+      classification, and message summaries (local providers: lmstudio,
+      ollama).</p>
+  </section>
+</section>
+
+<script>
+  function copyPlaintextToken() {
+    var code = document.querySelector('#token-plaintext-pre code');
+    if (!code) return;
+    var text = code.innerText;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text);
+    }
+  }
+  function hidePlaintextBanner() {
+    var b = document.getElementById('token-plaintext-banner');
+    if (b) b.style.display = 'none';
+  }
+  // HX-Trigger from POST /ui/settings/tokens carries the plaintext.
+  document.body.addEventListener('mailpi-token-issued', function (evt) {
+    var detail = evt.detail || {};
+    var token = (detail.token || '').toString();
+    if (!token) return;
+    var pre = document.querySelector('#token-plaintext-pre code');
+    if (pre) pre.textContent = token;
+    var banner = document.getElementById('token-plaintext-banner');
+    if (banner) banner.style.display = 'block';
+    var empty = document.getElementById('tokens-empty');
+    if (empty) empty.remove();
+    if (banner && banner.scrollIntoView) banner.scrollIntoView({behavior:'smooth', block:'start'});
+  });
+
+  // (categories / rules / classifier sections appended above)
+  // Prefill label from query string (?label=foo) — matches /ui/integrations CTA links.
+  (function () {
+    try {
+      var url = new URL(window.location.href);
+      var label = url.searchParams.get('label');
+      if (label) {
+        var input = document.querySelector('form.token-form input[name="label"]');
+        if (input && !input.value) input.value = label;
+      }
+    } catch (e) { /* no-op */ }
+  })();
+</script>
+{% endblock %}
