@@ -8,7 +8,9 @@ DATA_DIR = Path(os.environ.get("MAILPI_DATA_DIR", Path.home() / ".local" / "shar
 MAIL_ROOT = Path(os.environ.get("MAILPI_MAIL_ROOT", Path.home() / "Mail"))
 DB_PATH = DATA_DIR / "app.db"
 SECRET_KEY_PATH = DATA_DIR / "secret.key"
-SESSION_COOKIE = "mailpi_session"
+# Overridable so two instances on one hostname (e.g. a staging copy on another
+# port) don't overwrite each other's login cookie; cookies ignore the port.
+SESSION_COOKIE = os.environ.get("MAILPI_SESSION_COOKIE", "mailpi_session")
 # Double-submit CSRF cookie (readable by JS so forms can stamp it).
 CSRF_COOKIE = "mailpi_csrf"
 SESSION_MAX_AGE = 60 * 60 * 24 * 30
