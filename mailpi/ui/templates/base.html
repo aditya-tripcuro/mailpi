@@ -11,7 +11,7 @@
   <script src="/static/keyboard.js" defer></script>
   <script src="/static/prefetch.js" defer></script>
 </head>
-<body{% if active_nav == 'inbox' %} class="body-inbox"{% endif %}{% if selected_account %} data-active-account="{{ selected_account }}"{% endif %}{% if csrf_token and csrf_token != '' %} hx-headers='{"X-Mailpi-CSRF": "{{ csrf_token }}"}'{% endif %}>
+<body{% if active_nav == 'inbox' %} class="body-inbox"{% endif %}{% if selected_account %} data-active-account="{{ selected_account }}"{% endif %}{% set _csrf = csrf_token(request) %}{% if _csrf %} hx-headers='{"X-Mailpi-CSRF": "{{ _csrf }}"}'{% endif %}>
   {% block chrome %}
   {% if user %}
   <nav class="topnav">

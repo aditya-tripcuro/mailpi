@@ -121,3 +121,19 @@ def test_audit_records_source_ip(fresh_db, client):
     # /api/health is audit-exempt; other /api/ rows (if any) carry an IP or
     # None only when the peer is unknown in the test transport.
     assert isinstance(rows, list)
+
+
+def test_htmx_header_token_from_page_passes_csrf(client):
+    """HTMX forms (account edit, etc.) send the token rendered into <body
+    hx-headers>. It must be the real cookie value, not the repr of the
+    csrf_token() template helper, or every HTMX POST to /ui/ is a 403."""
+    token = _setup_and_login(client)
+    page = client.get("/ui/accounts")
+    assert page.status_code == 200
+    m = re.search(r'"X-Mailpi-CSRF": "([^"]*)"', page.text)
+    assert m, "base.html must render hx-headers with the CSRF token"
+    assert m.group(1) == token
+    r = client.post("/ui/accounts/no-such-account",
+                    headers={"X-Mailpi-CSRF": m.group(1), "HX-Request": "true"},
+                    data={"display_name": "x"})
+    assert r.status_code != 403, r.text
