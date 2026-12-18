@@ -18,6 +18,12 @@ uv run python -c "import mailpi.main"   # fast import smoke test
 bin/mailpi-doctor       # deployment health checks (exit 1 on failure)
 ```
 
+The running service uses the `~/mailpi-live` worktree (branch `live`), not
+this checkout. Never edit there: ship by pushing to `main` and running
+`bin/mailpi-deploy` (`--dry-run` / `--status` first). Never push `live` or
+merge it into `main`: on an existing install it may still carry pre-publication
+history.
+
 Tests run against a temp DB via the fixture in `tests/conftest.py` — never
 against the live `~/.local/share/mailpi/app.db`. Set `MAILPI_DATA_DIR` (and,
 for filesystem-touching tests, `HOME`) to a tmpdir before importing `mailpi.*`

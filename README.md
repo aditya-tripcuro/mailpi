@@ -130,6 +130,18 @@ tailnet HTTPS URL, and `tailscale funnel` can expose it publicly if you want
 | `mailpi-storage [--refresh] [--json]` | Where the bytes live (per-account, per-table) |
 | `mailpi-doctor [--deep] [--json]` | Deployment health checks (exit 1 on failure) |
 | `mailpi-pass <account> <imap\|smtp>` | Print a stored password (used by mbsync PassCmd) |
+| `mailpi-deploy [ref] [--dry-run] [--status] [--rollback]` | Promote a published commit to the running instance (backup, restart, health check, auto-rollback) |
+
+### Developing alongside a running instance
+
+Keep the service on its own git worktree so edits never reach it until you
+deploy. Run the service from `~/mailpi-live` (a worktree on a `live` branch:
+`git worktree add -b live ~/mailpi-live origin/main`) and develop in the main
+checkout. To ship: commit, push to `main`, then run `bin/mailpi-deploy`. It
+only deploys commits already on `origin/main`. It backs up `app.db`, moves
+`live`, runs `uv sync`, restarts `mailpi-web`, waits for `/healthz`, runs
+`mailpi-doctor`, and puts the previous commit back if any of that fails.
+`--status` shows what is pending; `--rollback` undoes the last deploy.
 
 ## API quickstart
 

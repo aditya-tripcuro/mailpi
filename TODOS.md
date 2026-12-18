@@ -14,6 +14,34 @@
 **Priority:** P3
 **Depends on:** Milestone 2 bare-metal gate and `mailpi-vaultd` shipped.
 
+## Auth
+
+### Email as a second factor
+
+**What:** Offer a code sent by email as a 2FA option next to the authenticator app and backup codes.
+
+**Why:** The owner asked for it (CEO review 2, 2026-11-27). Some users have no authenticator app.
+
+**Context:** Deferred in CEO-2 decision C2 (answer Q2). Sending mail needs SMTP credentials, which live inside the encrypted volume (D6), so no code can be sent while the box is locked. Workable version: email codes only for logins while unlocked; the authenticator or a backup code at unlock. The rejected alternative kept one sender's credentials outside the volume, which weakens D6.
+
+**Effort:** S
+**Priority:** P2
+**Depends on:** CEO-2 C1 (passphrase + TOTP) shipped.
+
+## Distribution
+
+### Native Windows and macOS ports (no Linux VM)
+
+**What:** Run natively on Windows and macOS and ship real desktop packages (.exe/.msi, .app/.dmg, AppImage), instead of the Linux core inside WSL2 (Windows) or a Lima VM (macOS).
+
+**Why:** No hidden VM (about 1 GB) starting with the OS; installs feel like a normal desktop app.
+
+**Context:** CEO-2 decision C3 (answer Q6, 2026-11-27): ship "Linux core on every OS" now, with this TODO for native ports. A native port must replace mbsync with built-in IMAP sync and the gocryptfs/LUKS volume with app-level or OS-native encryption, which reopens approved D6 (one owner-unlocked encrypted volume). It must keep the same lock semantics: 423 for everyone while locked (D4).
+
+**Effort:** XL
+**Priority:** P3
+**Depends on:** The Linux-core installers shipped (curl/.deb, winget → WSL2, brew → Lima).
+
 ## Design
 
 ### Light theme and follow-system appearance

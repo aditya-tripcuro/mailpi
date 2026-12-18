@@ -78,6 +78,23 @@ def render_mbsyncrc(accounts: list[dict]) -> str:
     return "\n".join(blocks)
 
 
+def _smtp_files_sent_copy(smtp_host: str) -> bool:
+    """Gmail's SMTP files every message it relays in [Gmail]/Sent Mail."""
+    host = (smtp_host or "").strip().lower()
+    return host == "smtp.gmail.com" or host.endswith("googlemail.com")
+
+
+def _send_copy_block(name: str, smtp_host: str) -> str:
+    """Turn off himalaya's save-copy where the SMTP server already keeps one.
+
+    Otherwise himalaya appends a second copy (no Message-ID) to a local "Sent"
+    folder that mbsync pushes back up, so every sent mail shows up twice.
+    Other providers keep himalaya's default so a sent copy is still saved."""
+    if not _smtp_files_sent_copy(smtp_host):
+        return ""
+    return f"\n[accounts.{name}.message.send]\nsave-copy = false\n"
+
+
 def _render_real_block(a: dict) -> str:
     name = a["name"]
     email = _toml_escape(a["email"])
@@ -113,6 +130,7 @@ def _render_real_block(a: dict) -> str:
         f'login = "{email}"\n'
         f'auth.type = "password"\n'
         f'auth.cmd = "{smtp_auth_cmd}"\n'
+        + _send_copy_block(name, a["smtp_host"])
     )
 
 
@@ -149,6 +167,7 @@ def _render_alias_block(alias: dict, parent: dict, has_alias_smtp_override: bool
         f'login = "{parent_email}"\n'
         f'auth.type = "password"\n'
         f'auth.cmd = "{smtp_auth_cmd}"\n'
+        + _send_copy_block(name, alias["smtp_host"])
     )
 
 

@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""mailpi-deploy — promote a tested commit of `main` to the running instance.
+
+Development happens in the main checkout (tracks GitHub). The service runs
+from a separate *live* worktree of the same repo, on its own branch, and only
+changes when this script moves that branch. Personal data (configs, secrets,
+app.db, Maildir) lives outside the repo, so it is never part of a deploy.
+
+Usage:
+    mailpi-deploy                 # deploy origin/main (fetched first)
+    mailpi-deploy <ref>           # deploy a specific published commit/tag
+    mailpi-deploy --dry-run       # show what would happen, change nothing
+    mailpi-deploy --status        # live commit, last deploy, what's pending
+    mailpi-deploy --rollback      # return to the commit before the last deploy
+
+A deploy: checks the live worktree is clean → backs up app.db (SQLite online
+backup, keeps the newest few) → moves the live branch → `uv sync` → restarts
+the service → waits for /healthz → runs bin/mailpi-doctor. If any step after
+the branch move fails, it puts the previous commit back and restarts. It
+never restores the database itself; it prints the backup path instead.
+
+Only commits already on origin/main are deployed (pass --allow-unpublished to
+override), so what runs is always something that is public and reviewed.
+Deploy markers live under refs/deploys/*, which `git push --all/--tags` never
+sends.
+
+Environment (defaults in brackets):
+    MAILPI_LIVE_DIR       live worktree            [~/mailpi-live]
+    MAILPI_LIVE_BRANCH    branch it has checked out [live]
+    MAILPI_SERVICE        systemd --user unit      [mailpi-web]
+    MAILPI_DATA_DIR       data dir holding app.db  [~/.local/share/mailpi]
+    MAILPI_DEPLOY_HEALTH_URL  health probe  [http://127.0.0.1:<unit port>/healthz]
+    MAILPI_DEPLOY_KEEP_BACKUPS  DB backups kept    [3]
+
+Exit codes: 0 = deployed (or nothing to do), 1 = failed (rolled back if it
+got that far), 2 = refused before changing anything.
+"""
+import argparse
+import datetime as dt
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+LIVE_DIR = Path(os.environ.get("MAILPI_LIVE_DIR", HOME / "mailpi-live")).expanduser()
+LIVE_BRANCH = os.environ.get("MAILPI_LIVE_BRANCH", "live")
+SERVICE = os.environ.get("MAILPI_SERVICE", "mailpi-web")
+DATA_DIR = Path(
+    os.environ.get("MAILPI_DATA_DIR") or HOME / ".local" / "share" / "mailpi"
+).expanduser()
+KEEP_BACKUPS = int(os.environ.get("MAILPI_DEPLOY_KEEP_BACKUPS", "3"))
+HEALTH_TIMEOUT = float(os.environ.get("MAILPI_DEPLOY_HEALTH_TIMEOUT", "60"))
+REF_CURRENT = "refs/deploys/current"
+REF_ROLLBACK = "refs/deploys/rollback"
+PUBLISHED = "origin/main"
+
+
+class Refused(Exception):
+    """Stop before anything changed (exit 2)."""
+
+
+class StepFailed(Exception):
+    """A step after the branch move failed (exit 1, roll back)."""
+
+
+def say(msg: str) -> None:
+    print(f"mailpi-deploy: {msg}", flush=True)
+
+
+def run(*argv, cwd=None, check=True, capture=True) -> str:
+    p = subprocess.run(
+        [str(a) for a in argv], cwd=cwd, text=True,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.STDOUT if capture else None,
+    )
+    if check and p.returncode != 0:
+        out = (p.stdout or "").strip()
+        raise subprocess.CalledProcessError(p.returncode, argv, out)
+    return (p.stdout or "").strip()
+
+
+def git(*argv, check=True) -> str:
+    return run("git", "-C", LIVE_DIR, *argv, check=check)
+
+
+def rev(ref: str) -> str | None:
+    out = subprocess.run(
+        ["git", "-C", str(LIVE_DIR), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+        text=True, capture_output=True,
+    )
+    return out.stdout.strip() or None
+
+
+def short(sha: str | None) -> str:
+    if not sha:
+        return "-"
+    return git("log", "-1", "--format=%h %s", sha)
+
+
+def uv_bin() -> str:
+    found = shutil.which("uv") or str(HOME / ".local" / "bin" / "uv")
+    return found
+
+
+def health_url() -> str:
+    if os.environ.get("MAILPI_DEPLOY_HEALTH_URL"):
+        return os.environ["MAILPI_DEPLOY_HEALTH_URL"]
+    port = "9999"
+    env = run("systemctl", "--user", "show", SERVICE, "-p", "Environment", check=False)
+    for tok in env.removeprefix("Environment=").split():
+        if tok.startswith("MAILPI_WEB_PORT="):
+            port = tok.split("=", 1)[1]
+    return f"http://127.0.0.1:{port}/healthz"
+
+
+# --- checks -----------------------------------------------------------------
+
+
+def preflight() -> str:
+    """Validate the live worktree; return the commit it is on."""
+    if not (LIVE_DIR / ".git").exists():
+        raise Refused(f"{LIVE_DIR} is not a git checkout (set MAILPI_LIVE_DIR)")
+    branch = git("rev-parse", "--abbrev-ref", "HEAD")
+    if branch != LIVE_BRANCH:
+        raise Refused(f"{LIVE_DIR} is on '{branch}', expected '{LIVE_BRANCH}'")
+    dirty = git("status", "--porcelain", "--untracked-files=no")
+    if dirty:
+        raise Refused(
+            f"{LIVE_DIR} has local edits — the live checkout must stay clean; "
+            "move them to the main checkout first:\n" + dirty
+        )
+    return rev("HEAD")
+
+
+def resolve_target(ref: str, allow_unpublished: bool) -> str:
+    target = rev(ref)
+    if not target:
+        raise Refused(f"unknown ref '{ref}'")
+    if not allow_unpublished:
+        if not rev(PUBLISHED):
+            raise Refused(f"no {PUBLISHED} — add the GitHub remote or pass --allow-unpublished")
+        published = subprocess.run(
+            ["git", "-C", str(LIVE_DIR), "merge-base", "--is-ancestor", target, PUBLISHED]
+        ).returncode == 0
+        if not published:
+            raise Refused(
+                f"{short(target)} is not on {PUBLISHED}; push it first "
+                "(or pass --allow-unpublished)"
+            )
+    return target
+
+
+# --- steps ------------------------------------------------------------------
+
+
+def backup_db(tag: str) -> Path | None:
+    db = DATA_DIR / "app.db"
+    if not db.exists():
+        say(f"no database at {db}; skipping backup")
+        return None
+    bdir = DATA_DIR / "backups"
+    bdir.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(bdir, 0o700)
+    dest = bdir / f"app-predeploy-{tag}.db"
+    tmp = dest.with_suffix(".db.tmp")
+    if (shutil.disk_usage(bdir).free) < db.stat().st_size * 1.2:
+        raise Refused(f"not enough free space in {bdir} to back up {db}")
+    say(f"backing up {db} → {dest} (online, the service keeps running)")
+    old_umask = os.umask(0o077)
+    try:
+        src = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30)
+        dst = sqlite3.connect(tmp)
+        with dst:
+            src.backup(dst, pages=4096, sleep=0.01)
+        dst.close()
+        src.close()
+        os.replace(tmp, dest)
+    finally:
+        os.umask(old_umask)
+        if tmp.exists():
+            tmp.unlink()
+    backups = sorted(bdir.glob("app-predeploy-*.db"))
+    for stale in backups[:-KEEP_BACKUPS] if KEEP_BACKUPS > 0 else []:
+        stale.unlink()
+        say(f"removed old backup {stale.name}")
+    return dest
+
+
+def switch_to(sha: str) -> None:
+    git("reset", "--hard", "--quiet", sha)
+    run(uv_bin(), "sync", "--frozen", "--project", LIVE_DIR, "--quiet")
+
+
+def restart_and_check() -> None:
+    try:
+        run("systemctl", "--user", "restart", SERVICE)
+    except subprocess.CalledProcessError as exc:
+        raise StepFailed(f"restart of {SERVICE} failed: {exc.output}") from exc
+    url = health_url()
+    deadline = time.monotonic() + HEALTH_TIMEOUT
+    last = ""
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=5) as r:
+                if r.status == 200:
+                    break
+                last = f"HTTP {r.status}"
+        except (urllib.error.URLError, OSError) as exc:
+            last = str(exc)
+        time.sleep(1)
+    else:
+        raise StepFailed(f"{url} not healthy after {HEALTH_TIMEOUT:g}s ({last})")
+    say(f"{url} is healthy")
+    doctor = LIVE_DIR / "bin" / "mailpi-doctor"
+    if doctor.exists():
+        p = subprocess.run([str(doctor)], text=True, capture_output=True)
+        for line in p.stdout.splitlines():
+            if line.startswith(("✘", "!")) or "checks:" in line:
+                print("  " + line)
+        if p.returncode != 0:
+            raise StepFailed("mailpi-doctor reported failures")
+
+
+# --- commands ---------------------------------------------------------------
+
+
+def deploy(target: str, current: str, *, backup: bool, rolling_back: bool) -> int:
+    if target == current:
+        say(f"live is already on {short(current)}; nothing to do")
+        return 0
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    say(f"live:   {short(current)}")
+    say(f"target: {short(target)}")
+    if backup:
+        backup_db(f"{stamp}-{current[:7]}")
+    switched = False
+    try:
+        say(f"moving {LIVE_BRANCH} and syncing dependencies")
+        switched = True
+        switch_to(target)
+        say(f"restarting {SERVICE}")
+        restart_and_check()
+    except (StepFailed, subprocess.CalledProcessError) as exc:
+        detail = getattr(exc, "output", None) or str(exc)
+        say(f"FAILED: {detail}")
+        if switched:
+            say(f"rolling back to {short(current)}")
+            try:
+                switch_to(current)
+                restart_and_check()
+                say("rolled back; the service is on the previous commit")
+            except (StepFailed, subprocess.CalledProcessError) as exc2:
+                say(f"ROLLBACK ALSO FAILED: {getattr(exc2, 'output', None) or exc2}")
+                say(f"check `systemctl --user status {SERVICE}` and "
+                    f"`journalctl --user -u {SERVICE}`")
+        say("the database was not touched by the rollback; if the new code "
+            f"changed it, restore from {DATA_DIR / 'backups'} with the service stopped")
+        return 1
+    git("update-ref", "-m", f"deploy {stamp}", REF_ROLLBACK, current)
+    git("update-ref", "-m", f"deploy {stamp}", REF_CURRENT, target)
+    verb = "rolled back to" if rolling_back else "deployed"
+    say(f"{verb} {short(target)}")
+    return 0
+
+
+def status() -> int:
+    current = rev("HEAD")
+    print(f"live checkout : {LIVE_DIR} ({LIVE_BRANCH})")
+    print(f"running commit: {short(current)}")
+    print(f"rollback to   : {short(rev(REF_ROLLBACK))}")
+    pub = rev(PUBLISHED)
+    if pub:
+        print(f"{PUBLISHED:14}: {short(pub)}")
+        on_pub = subprocess.run(
+            ["git", "-C", str(LIVE_DIR), "merge-base", "--is-ancestor", current, pub]
+        ).returncode == 0
+        if on_pub:
+            pending = git("log", "--format=  %h %s", f"{current}..{pub}")
+            print("pending deploy:" + ("\n" + pending if pending else " none"))
+        else:
+            print("pending deploy: live is not on published history; "
+                  f"the next deploy replaces it with {PUBLISHED}")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("ref", nargs="?", default=PUBLISHED,
+                    help=f"commit, tag or branch to deploy (default {PUBLISHED})")
+    ap.add_argument("--status", action="store_true", help="show live vs published and exit")
+    ap.add_argument("--rollback", action="store_true",
+                    help="return to the commit live was on before the last deploy")
+    ap.add_argument("--dry-run", action="store_true", help="report the plan, change nothing")
+    ap.add_argument("--no-backup", action="store_true", help="skip the app.db backup")
+    ap.add_argument("--allow-unpublished", action="store_true",
+                    help=f"deploy a commit that is not on {PUBLISHED}")
+    ap.add_argument("--no-fetch", action="store_true", help="don't `git fetch origin` first")
+    args = ap.parse_args()
+
+    try:
+        if not args.no_fetch and git("remote", check=False):
+            git("fetch", "--quiet", "origin", check=False)
+        if args.status:
+            return status()
+        current = preflight()
+        if args.rollback:
+            target = rev(REF_ROLLBACK)
+            if not target:
+                raise Refused("no previous deploy recorded to roll back to")
+        else:
+            target = resolve_target(args.ref, args.allow_unpublished)
+        if args.dry_run:
+            say(f"would move {LIVE_BRANCH} {short(current)} → {short(target)}")
+            if target != current and subprocess.run(
+                ["git", "-C", str(LIVE_DIR), "merge-base", "--is-ancestor", current, target]
+            ).returncode == 0:
+                print(git("log", "--format=  %h %s", f"{current}..{target}"))
+            say(f"then: {'' if args.no_backup else 'back up app.db, '}uv sync, "
+                f"restart {SERVICE}, wait for {health_url()}, run mailpi-doctor")
+            return 0
+        return deploy(target, current, backup=not args.no_backup, rolling_back=args.rollback)
+    except Refused as exc:
+        say(f"refused: {exc}")
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
