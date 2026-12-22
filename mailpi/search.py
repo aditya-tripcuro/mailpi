@@ -347,7 +347,8 @@ def _index_folders(
     ``progress`` is an optional callable(indexed_total, path) for CLIs."""
     if not db.search_index_available():
         log.error("search index unavailable (FTS5 missing) — skipping index run")
-        return {"indexed": 0, "folders": 0, "skipped": True}
+        return {"indexed": 0, "folders": 0, "skipped": True,
+                "reason": "search index unavailable (FTS5 missing)"}
 
     batch = max(1, int(config.SEARCH_INDEX_BATCH))
     indexed = 0
@@ -660,6 +661,10 @@ def run_index_pass(*, record: bool = True) -> dict:
                          " busy mail was NOT indexed; some recent mail may be"
                          " missing from search results")
                 result["reason"] = error
+            elif result.get("skipped") and result.get("reason"):
+                # e.g. FTS5 missing — a skipped run recorded WITHOUT an error
+                # would read as healthy in index_status.
+                error = result["reason"]
             _record_run(result, started, error=error)
         if result.get("indexed"):
             log.info("index pass: %d messages indexed", result["indexed"])
@@ -1033,6 +1038,15 @@ def parse_query(raw: str, *, now: int | None = None) -> tuple[str, dict]:
                 # supplied filter with no value — fail loud, never treat as
                 # literal text.
                 raise QueryFilterError(f"filter {empty_name!r}: has an empty value")
+            if not himalaya._PROSE_TOKEN_RE.match(fld_empty + ":"):
+                # "received:" is a filter mistake ("what field is that?") —
+                # fail loud like its valued form; only known prose prefixes
+                # (Re:/Fwd:/...) stay literal.
+                raise QueryFilterError(
+                    f"unsupported filter {empty_name!r}: — known filters: "
+                    "from: to: subject: body: account: folder: after: "
+                    "before: since: until:"
+                )
             # Prose like "Re:" / "Fwd:" — an ordinary search term.
             fts_parts.append(_fts_quote(fld_empty + ":"))
             continue
@@ -1074,7 +1088,8 @@ def parse_query(raw: str, *, now: int | None = None) -> tuple[str, dict]:
             # literal result. Genuine prose keeps working via a narrow
             # whitelist: reply prefixes (Re:/Fwd:), clock times (14:30),
             # URLs (https://…), and quoted strings.
-            if himalaya.is_window_value(value):
+            if not is_quoted and himalaya.is_window_value(value) \
+                    and not himalaya._PROSE_TOKEN_RE.match(f"{field}:{value}"):
                 raise QueryFilterError(
                     f"unsupported time filter {field + ':' + value!r} — use "
                     "since:/after:/before:/until: (e.g. since:1h)"

@@ -527,3 +527,40 @@ def test_index_status_surfaces_scan_errors(fresh_db, tmp_path, monkeypatch):
         # No false "clean" signal: the estimate path couldn't inspect it.
     finally:
         os.chmod(cur, 0o755)
+
+
+def test_fts_unavailable_recorded_as_error(fresh_db, tmp_path, monkeypatch):
+    """A skipped FTS5-unavailable run must read as an error in index_last_run,
+    never as a healthy skip (agy round 8, live-verified gap)."""
+    import json as _json
+
+    monkeypatch.setattr("mailpi.accounts.list_real_account_names", lambda: [])
+    monkeypatch.setattr(search.db, "search_index_available", lambda: False)
+    res = search.run_index_pass()
+    assert res["skipped"] and res["reason"]
+    with fresh_db.get_conn() as conn:
+        rec = _json.loads(fresh_db.get_setting(conn, search.INDEX_RUN_KEY))
+    assert rec["error"] and "FTS5" in rec["error"]
+
+
+def test_tie_band_estimate_counts_unseen_late_arrival(fresh_db, tmp_path, monkeypatch):
+    """codex round 8: a late same-mtime arrival inside the tie band is
+    PENDING in index_status (location-verified), never a false clean."""
+    import os
+
+    from mailpi import maintenance
+
+    cur = _root(tmp_path) / "Acct" / "INBOX" / "cur"
+    cur.mkdir(parents=True, exist_ok=True)
+    t = 1_780_000_000.0
+    p1 = _write_eml(cur, "2.b:2,S", _mk(body="est-tie-1", msgid="<et1@x>"))
+    os.utime(p1, (t, t))
+    search._index_folders(["Acct"], since_watermark=True, max_files=None)
+    # Late arrival: same mtime, key sorts BEFORE the tie cursor, no location.
+    p0 = _write_eml(cur, "1.a:2,S", _mk(body="est-tie-0", msgid="<et0@x>"))
+    os.utime(p0, (t, t))
+    monkeypatch.setattr("mailpi.accounts.list_real_account_names", lambda: ["Acct"])
+
+    rep = maintenance.index_status(refresh=True)
+    acct = rep["accounts"][0]
+    assert acct["inbox_unindexed_estimate"] >= 1  # NOT a false clean

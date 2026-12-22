@@ -498,7 +498,8 @@ def _sync_hook_last_error() -> dict | None:
 
 
 def _inbox_stats(account: str, *, newer_than: float = 0.0,
-                 tie: tuple[float, str] | None = None) -> dict:
+                 tie: tuple[float, str] | None = None,
+                 conn=None) -> dict:
     """One scandir over <account>/INBOX/{cur,new}: newest file mtime and how
     many files are candidates for "not yet indexed" — newer than the
     watermark, or AT the watermark but past its tie cursor (a capped
@@ -536,8 +537,22 @@ def _inbox_stats(account: str, *, newer_than: float = 0.0,
                 newest = mt
             if mt > newer_than:
                 recent += 1
-            elif tie_mt is not None and mt == tie_mt                     and maildir.message_key(e.name) > tie_key:
-                recent += 1
+            elif tie_mt is not None and mt == tie_mt \
+                    and maildir.message_key(e.name) <= tie_key:
+                # Inside the tie group the watermark claims: only counted as
+                # done when the indexer actually recorded a location (the
+                # indexer verifies the same way — a late same-mtime arrival
+                # with an unseen key is PENDING, not clean).
+                if conn is None:
+                    recent += 1
+                else:
+                    seen = conn.execute(
+                        "SELECT 1 FROM message_locations WHERE account=?"
+                        " AND disk_folder='INBOX' AND maildir_key=?",
+                        (account, maildir.message_key(e.name)),
+                    ).fetchone()
+                    if seen is None:
+                        recent += 1
     return {"newest_mtime": int(newest) if newest else None, "newer_than": recent,
             "scan_errors": scan_errors}
 
@@ -607,8 +622,8 @@ def index_status(*, refresh: bool = False) -> dict:
             except (TypeError, ValueError):
                 acct_wm = 0.0
             tie = (acct_wm, tie_raw) if tie_raw and acct_wm > 0 else None
-            stats = _inbox_stats(name, newer_than=acct_wm, tie=tie)
             with db.get_conn() as conn:
+                stats = _inbox_stats(name, newer_than=acct_wm, tie=tie, conn=conn)
                 newest_indexed = conn.execute(
                     "SELECT MAX(indexed_at) FROM messages WHERE account=?", (name,)
                 ).fetchone()[0]
@@ -637,9 +652,17 @@ def index_status(*, refresh: bool = False) -> dict:
             index_rows = int(conn.execute(
                 "SELECT COUNT(*) FROM messages").fetchone()[0])
 
+    # Identity-backfill completeness: rows with mid=NULL predate the offline
+    # prepass — their search hits cannot complete the by-mid roundtrip until
+    # `bin/mailpi-index --prepass` runs (see rollout docs).
+    with db.get_conn() as conn:
+        rows_without_mid = int(conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE mid IS NULL").fetchone()[0])
+
     report = {
         "computed_at": now,
         "index_rows": index_rows,
+        "rows_without_mid": rows_without_mid,
         "last_index_run": last_run,
         "sync_hook_last_error": _sync_hook_last_error(),
         "accounts": per_account,
