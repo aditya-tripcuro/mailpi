@@ -7,9 +7,11 @@ work lives in mailpi.accounts / mailpi.himalaya / mailpi.api.mail.
 
 AUTH: every tool requires a bearer token validated against the same
 ``api_tokens`` table the HTTP API uses (mint: ``bin/mailpi-token mint <label>
-<read|write>``). The secret is read per call from ``MAILPI_MCP_TOKEN`` env or
-``config.MCP_AGENT_TOKEN_PATH`` (default ``~/.config/mailpi/agent.token``,
-chmod 600 — a group/world-readable file is refused). Revocation/expiry takes
+<read|write>``). The secret is read per call from ``MAILPI_MCP_TOKEN`` env
+(useful for same-host clients) or ``config.MCP_AGENT_TOKEN_PATH`` (default
+``~/.config/mailpi/agent.token``, chmod 600 — a group/world-readable file is
+refused). Note for SSH transports: an env var set on the LOCAL client does
+not cross the SSH boundary — remote clients use the token file on the Pi. Revocation/expiry takes
 effect mid-session (no per-call caching). Scopes: read tools need ``read``,
 mailbox/entity mutations need ``write``. Every call that reaches a tool body —
 success, tool error, or rejected token — lands in ``api_audit`` (method

@@ -212,9 +212,14 @@ unindexed message is invisible to every search path.
 
 ```bash
 bin/mailpi-token mint claude-code-read read     # plaintext shown once
-claude mcp add -e MAILPI_MCP_TOKEN=<token> mailpi -- /path/to/mailpi/.venv/bin/python -m mailpi.mcp_server
-# over SSH from another machine:
-claude mcp add -e MAILPI_MCP_TOKEN=<token> mailpi -- ssh <pi> /path/to/mailpi/.venv/bin/python -m mailpi.mcp_server
+
+# Same host as the Pi (recommended — no token in client configs):
+echo '<token>' > ~/.config/mailpi/agent.token && chmod 600 ~/.config/mailpi/agent.token
+claude mcp add mailpi -- /path/to/mailpi/.venv/bin/python -m mailpi.mcp_server
+
+# From another machine over SSH: env vars set locally do NOT cross the SSH
+# boundary — use the token FILE on the Pi (above), not -e MAILPI_MCP_TOKEN.
+claude mcp add mailpi -- ssh <pi> /path/to/mailpi/.venv/bin/python -m mailpi.mcp_server
 ```
 
 Every tool call requires a bearer token validated against the same

@@ -505,3 +505,25 @@ def test_cross_account_same_message_id_search_visibility(fresh_db, tmp_path):
     assert search.search_messages("cross-acct-visibility")["total"] == 1
     assert search.search_messages("cross-acct-visibility account:Work")["total"] == 1
     assert search.search_messages("cross-acct-visibility account:Acme")["total"] == 0
+
+
+def test_index_status_surfaces_scan_errors(fresh_db, tmp_path, monkeypatch):
+    """An unreadable INBOX must surface as inbox_scan_errors — never read as
+    a clean freshness report (codex round 7)."""
+    import os
+
+    from mailpi import maintenance
+
+    cur = _root(tmp_path) / "Locked" / "INBOX" / "cur"
+    cur.mkdir(parents=True, exist_ok=True)
+    _write_eml(cur, "1.a:2,S", _mk(body="scanlock-term", msgid="<sl@x>"))
+    os.chmod(cur, 0o000)  # unreadable directory
+    try:
+        monkeypatch.setattr("mailpi.accounts.list_real_account_names",
+                            lambda: ["Locked"])
+        rep = maintenance.index_status(refresh=True)
+        acct = rep["accounts"][0]
+        assert acct["inbox_scan_errors"], "unreadable INBOX must surface"
+        # No false "clean" signal: the estimate path couldn't inspect it.
+    finally:
+        os.chmod(cur, 0o755)

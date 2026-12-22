@@ -491,8 +491,9 @@ def _sync_hook_last_error() -> dict | None:
         return {"error": raw[:500]}
     if not isinstance(rec, dict):
         return {"error": str(rec)[:500]}
-    # Nested per-event format: the whole file only exists while a failure is
-    # unacknowledged (a successful stop POST clears it).
+    # Nested per-event format: entries persist until their own resolving
+    # event succeeds (successful stop -> "stop" resolved; successful start ->
+    # "start"; successful classify POST -> "classify-new").
     return rec
 
 
@@ -513,7 +514,8 @@ def _inbox_stats(account: str, *, newer_than: float = 0.0,
         if not d.is_dir():
             continue
         try:
-            entries = list(os.scandir(d))
+            with os.scandir(d) as it:
+                entries = list(it)
         except OSError as exc:
             # An unreadable INBOX must never read as "clean / zero pending":
             # surface it so the freshness gate cannot pass blind.
@@ -526,7 +528,9 @@ def _inbox_stats(account: str, *, newer_than: float = 0.0,
                 mt = e.stat().st_mtime
             except OSError:
                 # One file vanishing mid-scan (concurrent new/ -> cur/ rename,
-                # prune) must not abort the rest of the directory.
+                # prune) must not abort the rest of the directory — but it IS
+                # recorded: an unreadable file must not read as "counted".
+                scan_errors.append(f"{d.parent.name}/{d.name}: {e.name}: {e}")
                 continue
             if mt > newest:
                 newest = mt

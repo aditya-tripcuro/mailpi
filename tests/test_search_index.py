@@ -523,3 +523,60 @@ def test_scan_stat_failure_defers_folder_without_watermark_advance(fresh_db, tmp
     r2 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
     assert r2["indexed"] == 3
     assert search.search_messages("scanfail-3")["total"] == 1
+
+
+def test_late_arrival_same_mtime_never_skipped(fresh_db, tmp_path):
+    """Regression (codex round 7): a file delivered AFTER a capped pass, with
+    the same mtime as the watermark and a key sorting before the tie cursor,
+    must be indexed — the cursor skip verifies message_locations first."""
+    import os
+
+    cur = tmp_path / "Mail" / "Acct" / "INBOX" / "cur"
+    t = 1_770_000_000.0
+    # First pass: one file, watermark t, tie cursor = its key "2.b".
+    p1 = _write_eml(cur, "2.b:2,S", _mk(body="late-arrive-1", msgid="<la1@x>"))
+    os.utime(p1, (t, t))
+    r1 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
+    assert r1["indexed"] == 1
+    assert abs(float(search.db.get_setting_global(
+        "search_scan_ts:Acct:INBOX") or 0) - t) < 1
+
+    # LATER delivery with the SAME mtime and a key BEFORE the tie cursor:
+    # blind key-compare would skip this file forever.
+    p0 = _write_eml(cur, "1.a:2,S", _mk(body="late-arrive-0", msgid="<la0@x>"))
+    os.utime(p0, (t, t))
+    r2 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
+    assert r2["indexed"] == 1  # the unseen late arrival was indexed
+    assert search.search_messages("late-arrive-0")["total"] == 1
+    # And already-processed frontier members still don't re-index.
+    r3 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
+    assert r3["indexed"] == 0
+
+
+def test_write_error_defers_folder(fresh_db, tmp_path, monkeypatch):
+    """Any sqlite3.Error from index_message (not just lock contention)
+    defers the folder instead of advancing past unindexed mail."""
+    import sqlite3 as _sq
+
+    cur = tmp_path / "Mail" / "Acct" / "INBOX" / "cur"
+    for i in (1, 2, 3):
+        _write_eml(cur, f"{i}.w{i}:2,S", _mk(body=f"writeerr-{i}", msgid=f"<we{i}@x>"))
+
+    real = search.index_message
+    calls = {"n": 0}
+
+    def flaky(*a, **kw):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise _sq.IntegrityError("UNIQUE constraint failed")
+        return real(*a, **kw)
+
+    monkeypatch.setattr(search, "index_message", flaky)
+    r1 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
+    assert r1["deferred"] == 1  # whole pass deferred, not a silent skip
+    assert r1["indexed"] == 1
+
+    monkeypatch.setattr(search, "index_message", real)
+    r2 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
+    assert r2["indexed"] == 2
+    assert search.search_messages("writeerr-2")["total"] == 1

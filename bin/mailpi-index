@@ -74,13 +74,13 @@ def main() -> int:
     mode.add_argument("--run-once", action="store_true",
                       help="One bounded incremental pass (watermark-gated, capped) — "
                            "the mode the mailpi-index.timer runs every 5 minutes. "
-                           "Ignores --account/--rebuild/--reconcile.")
+                           "Cannot be combined with --account/--rebuild/--reconcile.")
     mode.add_argument("--repair", action="store_true",
                       help="Poison-date repair + arrival_ts backfill + window indexes "
                            "(batched, idempotent; run once after upgrading — the "
                            "CREATE INDEXes hold SQLite's write lock for their "
                            "duration, so run it soon after deploy, off-peak). "
-                           "Ignores --account/--rebuild/--reconcile.")
+                           "Cannot be combined with --account/--rebuild/--reconcile.")
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
     args = ap.parse_args()
     if (args.run_once or args.repair) and (args.account or args.rebuild or args.reconcile):
@@ -112,7 +112,8 @@ def main() -> int:
         try:
             res = search.repair_index(progress=_prog)
         except RuntimeError as exc:
-            err = {"error": "index_lock_held", "message": str(exc)}
+            code = "index_lock_unavailable" if "cannot open index lock" in str(exc) else "index_lock_held"
+            err = {"error": code, "message": str(exc)}
             if args.json:
                 print(_json.dumps(err))
             else:

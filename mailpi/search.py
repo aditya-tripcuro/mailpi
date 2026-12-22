@@ -302,12 +302,12 @@ def index_message(conn, account: str, disk_folder: str, maildir_key: str, path: 
         }
         conn.execute(_UPSERT_SQL, params)
         return True
-    except (sqlite3.OperationalError, sqlite3.IntegrityError):
-        # Any DB write error — transient lock contention, constraint
-        # failure, whatever — must reach the caller: the folder stops and
-        # retries, so the watermark never advances past a message that did
-        # not land in the index (a permanent-looking error retried per pass
-        # is cheaper than mail silently missing from search forever).
+    except sqlite3.Error:
+        # Any DB error — transient lock contention, constraint failure,
+        # whatever — must reach the caller: the folder stops and retries,
+        # so the watermark never advances past a message that did not land
+        # in the index (a permanent-looking error retried per pass is
+        # cheaper than mail silently missing from search forever).
         raise
     except Exception as exc:  # noqa: BLE001
         log.warning("index_message failed for %s: %s", path, exc)
@@ -435,9 +435,20 @@ def _index_folders(
                 for i, (maildir_key, path, mtime) in enumerate(entries):
                     if since_watermark and stored_tie and mtime == stored_wm \
                             and maildir_key <= stored_tie:
-                        # Already processed in a previous capped pass that
-                        # stopped inside this same-mtime group — resume past it.
-                        continue
+                        # Candidate for "already processed in a previous
+                        # capped pass that stopped inside this same-mtime
+                        # group". VERIFY, don't trust: a file delivered LATER
+                        # with the same mtime and a sorting-before key would
+                        # otherwise be skipped forever. The message_locations
+                        # PK lookup is instant and only exists for mail this
+                        # indexer has actually seen.
+                        seen = conn.execute(
+                            "SELECT 1 FROM message_locations WHERE account=?"
+                            " AND disk_folder=? AND maildir_key=?",
+                            (account, disk_folder, maildir_key),
+                        ).fetchone()
+                        if seen:
+                            continue
 
                     def _resume_before_i():
                         """The entry at i was NOT processed: roll the resume
@@ -454,10 +465,12 @@ def _index_folders(
                         conn.execute("SAVEPOINT per_msg")
                         ok = index_message(conn, account, disk_folder, maildir_key, path, mtime=mtime)
                         conn.execute("RELEASE per_msg")
-                    except (sqlite3.OperationalError, OSError) as exc:
-                        # DB busy (e.g. a post-sync burst of other writers).
-                        # Keep what's committed, stop this folder, and leave
-                        # the rest above the watermark for the next run.
+                    except (sqlite3.Error, OSError) as exc:
+                        # DB busy, a constraint violation, or an unreadable
+                        # file: keep what's committed, stop this folder, and
+                        # leave the rest above the watermark for the next
+                        # run (a permanent-looking error retried per pass is
+                        # cheaper than mail silently missing forever).
                         log.warning(
                             "index: %s/%s failed at %s, deferring %d file(s): %s",
                             account, disk_folder, path.name, len(entries) - i, exc,
@@ -614,6 +627,8 @@ def run_index_pass(*, record: bool = True) -> dict:
             # Lock genuinely held by another index pass. Leave the recorded
             # last-run untouched: a contention skip must not hide a prior
             # worker crash (index_status reads that record).
+            lock_fh.close()
+            lock_fh = None
             log.info("index pass: lock held (%s) — skipping", config.INDEX_LOCK_PATH)
             return {"indexed": 0, "folders": 0, "skipped": True,
                     "reason": "index lock held by another process"}
@@ -949,7 +964,7 @@ def _resolve_window_value(value: str, *, now: int, end: bool = False) -> int | N
     Returns the epoch bound, or raises QueryFilterError for anything
     unparseable — including empty values (a supplied-but-empty window is a
     caller error, never a silent no-filter)."""
-    v = (value or "").strip()
+    v = (value or "").strip().lower()
     if not v:
         raise QueryFilterError(
             "empty date/window value (use YYYY-MM-DD or a span like 30m/2h/1d)"

@@ -210,3 +210,13 @@ def test_corrupt_marker_unlinked_by_successful_stop(iso):
     r = _run_hook(env, "stop", "success")
     assert r.returncode == 0
     assert _marker(iso) is None
+
+
+def test_non_dict_json_marker_unlinked_by_successful_stop(iso):
+    """Valid JSON that isn't an object ("[]") used to crash _clear_events
+    (agy round 7, live-reproduced exit 1) — now removed cleanly."""
+    Path(iso["MAILPI_DATA_DIR"], "sync-hook-last-error").write_text("[]")
+    env = {**iso, "MAILPI_WEB_PORT": str(_serve([204, 204]))}
+    r = _run_hook(env, "stop", "success")
+    assert r.returncode == 0
+    assert _marker(iso) is None

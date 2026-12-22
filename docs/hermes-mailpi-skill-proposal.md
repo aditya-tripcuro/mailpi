@@ -38,9 +38,11 @@ Retrieval workflow (in order):
    staleness explicitly and fall through to Tier 3 — never claim a verified
    empty window from a stale index.
 2. `search_messages(query="since:1h")` (or `from:x since:12h` etc.). Check
-   `filters_applied`: `before_ts - after_ts` must match the requested window
-   and `after_ts` must sit near now. The result is arrival-based (mbsync
-   delivery time), which replaces the filename-epoch proxy.
+   `filters_applied`: `after_ts` must sit near now, and with no explicit
+   `before:` the upper bound is `before_ts == now_ts + 300` (300s sender-
+   clock slack), i.e. `before_ts - after_ts == window + 300`. The result is
+   arrival-based (mbsync delivery time), which replaces the filename-epoch
+   proxy.
 3. `read_message_by_mid(hit.mid)` for bodies; `uid` + `account` + `folder`
    for any flag/move. Never round-trip through `list_envelopes` for ids.
 4. `list_envelopes` is BROWSE-ONLY (it errors on any query by design). Do
