@@ -26,5 +26,6 @@ def fresh_db(tmp_path, monkeypatch):
     monkeypatch.setattr(maildir_mod, "MAILDIR_ROOT", tmp_path / "Mail")
     monkeypatch.setattr(secrets_mod, "SECRETS_DIR", tmp_path / "secrets")
     monkeypatch.setattr(config_mod, "COMPOSE_ATTACH_DIR", tmp_path / "att")
+    monkeypatch.setattr(config_mod, "INDEX_LOCK_PATH", data_dir / "index.lock")
     db_mod.migrate()
     return db_mod

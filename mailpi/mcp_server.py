@@ -45,28 +45,35 @@ def _diag(msg: str) -> None:
 def _presented_token() -> str | None:
     """The caller's token secret: env first, then the 0600 agent token file.
     Read per call so a rotated file takes effect without restarting clients.
-    Never returns the secret to logs or error messages."""
+    The file is opened O_NOFOLLOW and the mode checked on the open fd — a
+    symlink to a loose-perms file (or a mid-read perms race) is refused, not
+    followed. Never returns the secret to logs or error messages."""
     from mailpi import config
 
     secret = (os.environ.get("MAILPI_MCP_TOKEN") or "").strip()
     if secret:
         return secret
     p = config.MCP_AGENT_TOKEN_PATH
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
-        st = p.stat()
+        fd = os.open(p, os.O_RDONLY | nofollow)
     except OSError:
         return None
-    if st.st_mode & 0o077:
-        _diag(
-            f"agent token file {p} is group/world-readable "
-            f"({oct(st.st_mode & 0o777)}) — refusing it; chmod 600"
-        )
-        return None
     try:
-        return p.read_text().strip() or None
+        st = os.fstat(fd)
+        if st.st_mode & 0o077:
+            _diag(
+                f"agent token file {p} is group/world-readable "
+                f"({oct(st.st_mode & 0o777)}) — refusing it; chmod 600"
+            )
+            return None
+        data = os.read(fd, 4096).decode("utf-8", errors="replace").strip()
+        return data or None
     except OSError as exc:
         _diag(f"agent token file {p} unreadable: {exc}")
         return None
+    finally:
+        os.close(fd)
 
 
 def _audit(label: str | None, tool: str, status: int) -> None:
@@ -102,16 +109,31 @@ def _authenticate(scope: str, tool: str) -> dict:
     try:
         view = tokens.validate_secret(secret, scope)
     except tokens.TokenRejected as exc:
-        status = 403 if exc.code == "insufficient_scope" else 401
-        _audit(None, tool, status)
         if exc.code == "insufficient_scope":
+            # The token authenticated fine — attribute the attempted write to
+            # its label in the audit trail (matching what the HTTP path
+            # stashes before its scope check).
+            _audit(exc.label, tool, 403)
             raise McpAuthError(
                 f"tool '{tool}' requires write scope and the presented token "
                 "is read-only. Mint a write-scoped token for send/flag/move/"
                 "entity edits — keep day-to-day triage clients read-only."
             ) from exc
+        _audit(None, tool, 401)
         raise McpAuthError(f"{exc.reason} ({exc.code})") from exc
     return view
+
+
+def _audit_status(exc: BaseException) -> int:
+    """Map tool-body exceptions to honest audit statuses: caller-input errors
+    are 422s, not server errors. (QueryFilterError subclasses ValueError;
+    tools also raise plain ValueError for malformed input like a bad mid.)"""
+    from mailpi.himalaya import UnsupportedQueryError
+    from mailpi.search import QueryFilterError
+
+    if isinstance(exc, (QueryFilterError, UnsupportedQueryError, ValueError)):
+        return 422
+    return 500
 
 
 def _auth(scope: str):
@@ -132,11 +154,11 @@ def _auth(scope: str):
 
             @functools.wraps(fn)
             async def awrapper(*args, **kwargs):
-                view = _guard()
+                view = _guard()  # McpAuthError audited inside _authenticate
                 try:
                     result = await fn(*args, **kwargs)
-                except Exception:
-                    _audit(view["label"], fn.__name__, 500)
+                except Exception as exc:
+                    _audit(view["label"], fn.__name__, _audit_status(exc))
                     raise
                 _audit(view["label"], fn.__name__, 200)
                 return result
@@ -149,8 +171,8 @@ def _auth(scope: str):
             view = _guard()
             try:
                 result = fn(*args, **kwargs)
-            except Exception:
-                _audit(view["label"], fn.__name__, 500)
+            except Exception as exc:
+                _audit(view["label"], fn.__name__, _audit_status(exc))
                 raise
             _audit(view["label"], fn.__name__, 200)
             return result
@@ -190,7 +212,7 @@ async def list_envelopes(
     verification, durable `mid` for follow-up reads). Untranslatable queries
     raise a clear error — they never silently return unfiltered newest-N.
     """
-    if query:
+    if query and query.strip():
         from mailpi import himalaya
 
         raise himalaya.UnsupportedQueryError(
@@ -260,15 +282,20 @@ async def read_message_by_mid(mid: str) -> dict:
     """Read a single message by its durable id (`mid` from a search hit).
     Reliable across index rebuilds and folder moves — prefer this over
     `read_message` for anything you found via `search_messages`. Returns
-    headers + body."""
+    headers + body. Raises a tool error for an unknown mid."""
     import asyncio
+    import re as _re
 
     from mailpi import search
 
-    message = await asyncio.to_thread(search.read_by_mid, mid)
+    if not _re.fullmatch(r"m_[a-z2-7]+", (mid or "").strip()):
+        raise ValueError(f"malformed mid: {mid!r} — expected the m_… value from a search hit")
+    message = await asyncio.to_thread(search.read_by_mid, mid.strip())
     if message is None:
-        return {"error": "not_found",
-                "message": f"no on-disk copy resolves for mid {mid!r}"}
+        raise ValueError(
+            f"no on-disk copy resolves for mid {mid!r} — was the message pruned?"
+            " Re-run search_messages for a fresh hit."
+        )
     return message
 
 

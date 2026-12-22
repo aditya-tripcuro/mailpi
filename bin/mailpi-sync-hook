@@ -55,8 +55,9 @@ def _marker_path() -> Path:
 
 def _write_marker(event: str, error: str) -> None:
     """Record a failed/undeliverable hook POST so the staleness that follows is
-    *visible* (index_status / mailpi-doctor read this). Atomic write; a failure
-    here must never break the sync unit, so all errors are swallowed."""
+    *visible* (index_status / mailpi-doctor read this). Atomic write via a
+    PID-scoped temp name (systemd can overlap ExecStartPre/ExecStopPost invocations);
+    a failure here must never break the sync unit, so all errors are swallowed."""
     payload = json.dumps({
         "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "event": event,
@@ -66,7 +67,7 @@ def _write_marker(event: str, error: str) -> None:
     try:
         p = _marker_path()
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".tmp")
+        tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
         tmp.write_text(payload)
         os.replace(tmp, p)
     except OSError:
@@ -100,11 +101,16 @@ def _post(payload: dict, path: str = "/ui/internal/sync-hook",
     # Default SSL context: full certificate verification for https targets.
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
-            return 200 <= r.status < 300
+            status = r.status
     except Exception as exc:
         sys.stderr.write(f"[mailpi-sync-hook] post failed: {exc}\n")
         _write_marker(event, f"{type(exc).__name__}: {exc}")
         return False
+    if 200 <= status < 300:
+        return True
+    sys.stderr.write(f"[mailpi-sync-hook] post returned HTTP {status}\n")
+    _write_marker(event, f"HTTP {status}")
+    return False
 
 
 def main() -> int:

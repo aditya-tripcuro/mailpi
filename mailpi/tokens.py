@@ -151,11 +151,14 @@ class TokenRejected(Exception):
 
     ``code`` is one of: ``missing`` (no token presented), ``invalid``,
     ``expired``, ``insufficient_scope``. The message never echoes the
-    presented secret."""
+    presented secret. ``label`` is set ONLY for ``insufficient_scope`` — the
+    token itself authenticated fine, so audit rows can attribute the
+    attempted write to it; rejected/untrusted tokens stay unattributed."""
 
-    def __init__(self, reason: str, code: str = "invalid"):
+    def __init__(self, reason: str, code: str = "invalid", label: str | None = None):
         self.reason = reason
         self.code = code
+        self.label = label
         super().__init__(reason)
 
 
@@ -207,7 +210,8 @@ def validate_secret(token: str, scope: str = "read") -> dict:
         if scope == "write" and row["scope"] != "write":
             raise TokenRejected(
                 "token scope insufficient: write required (mint a write-scoped "
-                "token, or use a read-only flow)", "insufficient_scope"
+                "token, or use a read-only flow)", "insufficient_scope",
+                label=row["label"],
             )
         try:
             cutoff = (

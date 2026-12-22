@@ -222,3 +222,37 @@ def test_audit_rows_record_success_and_rejections(fresh_db, monkeypatch):
     ]
     assert rows[1]["token_label"] == "audited"
     assert rows[0]["token_label"] is None  # rejected: no trusted identity
+
+
+def test_403_audit_row_attributes_the_read_token(fresh_db, monkeypatch):
+    """insufficient_scope audits WITH the token's label (the token
+    authenticated; only the scope check failed) — matching the HTTP path's
+    label-before-scope-check attribution."""
+    tok = tokens.mint(label="peeker", scope="read")["plaintext"]
+    monkeypatch.setenv("MAILPI_MCP_TOKEN", tok)
+    with pytest.raises(mcp_server.McpAuthError, match="write scope"):
+        asyncio.run(mcp_server.flag_message("Work", "1", "seen", True))
+    with fresh_db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT token_label, status FROM api_audit WHERE method='MCP'"
+            " ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    assert (row["token_label"], row["status"]) == ("peeker", 403)
+
+
+def test_caller_errors_audit_422_not_500(fresh_db, monkeypatch):
+    tok = tokens.mint(label="typo", scope="read")["plaintext"]
+    monkeypatch.setenv("MAILPI_MCP_TOKEN", tok)
+    with pytest.raises(ValueError):
+        asyncio.run(mcp_server.search_messages("x since:zzz"))
+    with pytest.raises(ValueError):
+        asyncio.run(mcp_server.read_message_by_mid("m_zzzz-not-in-db-zzzzzzzzzz"))
+    with fresh_db.get_conn() as conn:
+        rows = conn.execute(
+            "SELECT path, status FROM api_audit WHERE method='MCP'"
+            " ORDER BY id DESC LIMIT 2"
+        ).fetchall()
+    assert [(r["path"], r["status"]) for r in rows] == [
+        ("mcp:read_message_by_mid", 422),
+        ("mcp:search_messages", 422),
+    ]

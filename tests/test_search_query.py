@@ -122,3 +122,33 @@ def test_empty_query_yields_empty_match():
     match, filters = search.parse_query("")
     assert match == ""
     assert all(v is None for v in filters.values())
+
+
+def test_empty_window_values_raise():
+    """A supplied-but-empty window is a caller error — never a silent
+    no-filter (filters_applied would lie)."""
+    with pytest.raises(search.QueryFilterError):
+        search.parse_query('x since:""')
+    with pytest.raises(search.QueryFilterError):
+        search.search_messages("x", after="   ")
+    with pytest.raises(search.QueryFilterError):
+        search.search_messages("x", before="")
+    # None still means "not supplied" — the normal path.
+    _, filters = search.parse_query("x since:1h")
+    assert filters["after_ts"] is not None
+
+
+def test_translate_query_drops_mixed_colon_tokens(monkeypatch):
+    """`foo since:1h` must DROP, not narrow to a bare-text search for `foo`
+    (the silent-token-drop failure mode from the plan review)."""
+    from mailpi import himalaya
+
+    assert himalaya.translate_query("foo since:1h") is himalaya.TRANSLATE_DROP
+    assert himalaya.translate_query("from amazon since:1h") is himalaya.TRANSLATE_DROP
+    # Pure free text still degrades to the broad OR (documented behavior).
+    assert himalaya.translate_query("hello world") == (
+        "subject hello or body hello or from hello or to hello")
+    # Native himalaya space syntax passes through untouched.
+    assert himalaya.translate_query("from amazon") == "from amazon"
+    # Single-token colon shortcuts still translate.
+    assert himalaya.translate_query("from:amazon") == "from amazon"

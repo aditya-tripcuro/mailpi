@@ -25,6 +25,14 @@ MCP_AGENT_TOKEN_PATH = Path(
     or Path.home() / ".config" / "mailpi" / "agent.token"
 )
 
+# Cross-process mutual exclusion for incremental index passes (web worker vs
+# mailpi-index.timer vs each other). Same file systemd/mailpi-index.service
+# flocks; keep the two in sync.
+INDEX_LOCK_PATH = Path(
+    os.environ.get("MAILPI_INDEX_LOCK")
+    or Path.home() / ".config" / "mailpi" / "mailpi-index.lock"
+)
+
 # Plan §2.5.5 (write side): staging dir for compose-modal attachments before
 # send. One subdirectory per draft id; files named ``<attachment_id>__<name>``
 # so the original filename round-trips even when stripped from URLs.

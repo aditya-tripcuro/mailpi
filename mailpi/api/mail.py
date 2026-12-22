@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import uuid as _uuid
 from pathlib import Path
 
@@ -11,6 +12,10 @@ from pydantic import BaseModel, Field
 from .. import accounts as accounts_mod
 from .. import auth, config, db, himalaya
 from .. import search as search_mod
+
+# Durable message ids minted by search._new_mid: "m_" + base32 (lowercase,
+# no 0/1/8/9).
+_MID_RE = re.compile(r"m_[a-z2-7]+")
 
 router = APIRouter()
 log = logging.getLogger("mailpi.api.mail")
@@ -242,9 +247,7 @@ async def read_message_by_mid(
     BEFORE `/messages/{message_id}` so the literal `by-mid` prefix is never
     swallowed by the `{message_id}` path param (FastAPI matches in declaration
     order)."""
-    import re as _re
-
-    if not _re.fullmatch(r"m_[a-z2-7]+", mid or ""):
+    if not _MID_RE.fullmatch(mid or ""):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=f"unknown mid: {mid!r}"
         )

@@ -219,7 +219,7 @@ Headers: Authorization: Bearer YOUR_MAILPI_TOKEN
     <h3>Worked example: &ldquo;Find me all emails related to Jane Doe&rdquo;</h3>
     <ol class="entity-flow">
       <li>Agent calls <code>get_entity("Jane Doe")</code>. If a profile exists, it gets aliases + emails + affiliations injected.</li>
-      <li>Agent runs <code>list_envelopes(query="from jane@example.com or from jane")</code> for each known identifier.</li>
+      <li>Agent runs <code>search_messages(query="from:jane@example.com or from:jane")</code> for each known identifier (envelope listing is browse-only — it rejects queries).</li>
       <li>Agent reads top messages, summarizes.</li>
       <li>While reading, the agent extracts new facts (a new phone number, a new org affiliation, a new alias) and calls <code>upsert_entity(...)</code> to merge them. The next query benefits.</li>
     </ol>
@@ -230,7 +230,8 @@ Headers: Authorization: Bearer YOUR_MAILPI_TOKEN
 Claude:
 &rarr; calls get_entity(name="Jane Doe")
 &rarr; gets {emails: ["jane@example.com"], aliases: ["Jane"], affiliations: [{org: "Example Corp", role: "Founder &amp; CEO"}], mention_count: 7}
-&rarr; calls list_envelopes(account="{{ example_account }}", query="from jane@example.com")
+&rarr; calls search_messages(query="from:jane@example.com since:30d")
+&rarr; opens hits via read_message_by_mid(hit.mid)
 &rarr; reads top 3 messages
 &rarr; extracts new fact: phone "+1-401-555-0123"
 &rarr; calls upsert_entity(name="Jane Doe", kind="person", fields={phones: ["+1-401-555-0123"]}, source_message_id=..., source_account=...)

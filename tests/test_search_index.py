@@ -354,3 +354,76 @@ def test_malformed_message_still_skipped_not_retried_forever(fresh_db, tmp_path,
     monkeypatch.setattr(search, "extract_index_fields", bad_second)
     assert search._index_folders(["Acct"], since_watermark=True, max_files=None)["indexed"] == 2
     assert search._index_folders(["Acct"], since_watermark=True, max_files=None)["indexed"] == 0
+
+
+def test_new_file_in_new_dir_does_not_rewind_watermark(fresh_db, tmp_path):
+    """Regression (review round 1): Maildir deliveries write into INBOX/cur
+    and INBOX/new — the INBOX dir ITSELF never changes mtime. The clock-step
+    guard must compare the SUBDIR mtimes, not the parent's, or every
+    incremental pass full-rescans and can rewind the watermark backwards
+    (starving new arrivals)."""
+    import os
+    import time as _t
+
+    root = tmp_path / "Mail"
+    inbox_new = root / "Acct" / "INBOX" / "new"
+    (root / "Acct" / "INBOX" / "cur").mkdir(parents=True, exist_ok=True)
+    p1 = _write_eml(inbox_new, "1.a,U=1", _mk(body="rewind-term-1", msgid="<r1@x>"))
+    now = _t.time()
+    os.utime(p1, (now, now))
+    r1 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
+    assert r1["indexed"] == 1
+    wm_after_r1 = float(search.db.get_setting_global(
+        "search_scan_ts:Acct:INBOX") or 0)
+
+    # Second delivery into new/ — INBOX's own mtime is untouched by this.
+    r2 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
+    # Nothing new → no work, and the stored watermark must never go backwards.
+    assert r2["indexed"] == 0
+    wm_after_r2 = float(search.db.get_setting_global(
+        "search_scan_ts:Acct:INBOX") or 0)
+    assert wm_after_r2 >= wm_after_r1 > 0
+
+    # A genuinely newer file is still picked up on the next pass.
+    p2 = _write_eml(inbox_new, "2.b,U=2", _mk(body="rewind-term-2", msgid="<r2@x>"))
+    os.utime(p2, (now + 30, now + 30))
+    r3 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
+    assert r3["indexed"] == 1
+
+
+def test_capped_same_mtime_group_drains_across_passes(fresh_db, tmp_path):
+    """A same-mtime burst group larger than the per-run cap must drain over
+    successive runs — neither re-processing its head forever (starvation) nor
+    losing members (the old back-off bug class)."""
+    import os
+    import time as _t
+
+    root = tmp_path / "Mail"
+    cur = root / "Acct" / "INBOX" / "cur"
+    t = 1_750_000_000.0
+    paths = []
+    for i in range(1, 5):
+        p = _write_eml(cur, f"{i}.f{i}:2,S",
+                       _mk(body=f"tie-group-{i}", msgid=f"<tie{i}@x>"))
+        os.utime(p, (t, t))
+        paths.append(p)
+
+    seen: set[str] = set()
+    passes = 0
+    while passes < 6:
+        passes += 1
+        r = search._index_folders(["Acct"], since_watermark=True, max_files=2)
+        if r["indexed"] == 0:
+            break
+        conn = fresh_db.connect()
+        keys = {row[0] for row in conn.execute(
+            "SELECT rfc822_id FROM messages WHERE body LIKE 'tie-group-%'"
+        ).fetchall()}
+        conn.close()
+        seen |= keys
+        # Each pass must make forward progress: at most the 2 previously-done
+        # frontier files get re-listed, but new ones keep appearing.
+    assert seen == {"<tie1@x>", "<tie2@x>", "<tie3@x>", "<tie4@x>"}, seen
+    # And once drained, further passes do no work.
+    r_final = search._index_folders(["Acct"], since_watermark=True, max_files=None)
+    assert r_final["indexed"] == 0

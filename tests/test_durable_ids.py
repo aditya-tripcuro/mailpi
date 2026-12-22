@@ -217,6 +217,66 @@ def test_maintenance_index_status_shape(fresh_db, tmp_path, monkeypatch):
     rep2 = maintenance.index_status(refresh=True)
     assert rep2["sync_hook_last_error"]["event"] == "stop"
 
-    # Cache: second read within TTL is served from cache and flagged.
+    # Cache: second read within TTL serves the expensive INBOX scans from the
+    # cache but keeps the cheap reads (hook error, last run) live.
     rep3 = maintenance.index_status()
-    assert rep3.get("cached") is True
+    assert rep3.get("accounts_cached") is True
+    assert rep3["sync_hook_last_error"]["event"] == "stop"
+
+
+def test_index_status_estimate_is_per_account(fresh_db, tmp_path, monkeypatch):
+    """A current account must not mask a stalled one: each account's INBOX is
+    compared against ITS OWN watermark (the review's global-max bug made a
+    fresh folder report zero unindexed mail for a stale account)."""
+    from mailpi import maintenance
+
+    pa = _write_eml(_root(tmp_path) / "AcctA" / "INBOX" / "cur", "1.a:2,S",
+                    _mk(body="acct-a-term", msgid="<a1@x>"))
+    pb = _write_eml(_root(tmp_path) / "AcctB" / "INBOX" / "cur", "1.b:2,S",
+                    _mk(body="acct-b-term", msgid="<b1@x>"))
+    conn = fresh_db.connect()
+    assert search.index_message(conn, "AcctA", "INBOX", "1.a", pa)
+    assert search.index_message(conn, "AcctB", "INBOX", "1.b", pb)
+    conn.close()
+    monkeypatch.setattr("mailpi.accounts.list_real_account_names",
+                        lambda: ["AcctA", "AcctB"])
+
+    # Only AcctA advances its watermark; AcctB's indexer is (simulated) stalled
+    # — its on-disk file is newer than its watermark and never indexed.
+    import time as _t
+    with fresh_db.get_conn() as conn:
+        fresh_db.set_setting(
+            conn, "search_scan_ts:AcctA:INBOX", repr(float(_t.time() + 60)))
+        fresh_db.set_setting(
+            conn, "search_scan_ts:AcctB:INBOX", repr(0.0))
+
+    rep = maintenance.index_status(refresh=True)
+    est = {a["name"]: a["inbox_unindexed_estimate"] for a in rep["accounts"]}
+    assert est["AcctA"] == 0           # current → nothing above its watermark
+    assert est["AcctB"] >= 1           # stalled → its file shows up
+
+
+def test_repair_backfills_arrival_after_new_to_cur_rename(fresh_db, tmp_path):
+    """Review round 1: repair must resolve rows through the same path
+    resolver as reads — a file that moved (new/ -> cur/) since indexing still
+    gets its arrival_ts backfilled from the found file."""
+    import os
+
+    p = _write_eml(_root(tmp_path) / "Work" / "INBOX" / "new", "9.z,U=9",
+                   _mk(body="repair-rename-term", msgid="<rn@x>"))
+    conn = fresh_db.connect()
+    assert search.index_message(conn, "Work", "INBOX", "9.z,U=9", p)
+    conn.execute("UPDATE messages SET arrival_ts=NULL")
+    conn.commit()
+    conn.close()
+    # mbsync's flag rename happens after indexing.
+    dest = _root(tmp_path) / "Work" / "INBOX" / "cur" / "9.z,U=9:2,S"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    p.rename(dest)
+
+    st = search.repair_index()
+    assert st["arrival_backfilled"] == 1
+    conn = fresh_db.connect()
+    val = conn.execute("SELECT arrival_ts FROM messages").fetchone()[0]
+    conn.close()
+    assert val is not None

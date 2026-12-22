@@ -75,9 +75,15 @@ def main() -> int:
                          "the mode the mailpi-index.timer runs every 5 minutes.")
     ap.add_argument("--repair", action="store_true",
                     help="Poison-date repair + arrival_ts backfill + window index "
-                         "(batched, idempotent; run once after upgrading).")
+                         "(batched, idempotent; run once after upgrading — the "
+                         "final CREATE INDEX holds SQLite's write lock for its "
+                         "duration, so run it soon after deploy, off-peak).")
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
     args = ap.parse_args()
+    if args.run_once and args.repair:
+        ap.error("--run-once and --repair are separate modes — pick one")
+    if (args.run_once or args.repair) and args.account:
+        ap.error("--account only applies to full backfill/prepass modes")
 
     import json as _json
 

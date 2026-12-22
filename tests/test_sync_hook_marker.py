@@ -110,7 +110,8 @@ def test_server_error_records_marker(iso):
 def test_classify_new_failure_distinguished(iso):
     # sync-hook succeeds (204), classify-new gets a 500 — the marker must say
     # which endpoint failed so indexing is never blamed for it.
-    env = {**iso, "MAILPI_WEB_PORT": str(_serve(204))}  # 1st conn: 204, 2nd: refused
+    env = {**iso, "MAILPI_WEB_PORT": str(_serve(204))}  # sync-hook POST gets the 204;
+    # the classify-new POST then finds the one-shot server closed → refused
     r = _run_hook(env, "stop", "success")
     assert r.returncode == 0
     marker = _marker(iso)

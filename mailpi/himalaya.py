@@ -202,6 +202,10 @@ class UnsupportedQueryError(Exception):
 
 _Q_DATE_RE = re.compile(r"^(before|after)\s*:\s*(\d{4}-\d{2}-\d{2})$", re.IGNORECASE)
 _Q_FIELD_RE = re.compile(r"^(from|to|subject|body|flag)\s*:\s*(\S.*)$", re.IGNORECASE)
+# Any `word:` prefix — himalaya's own filter syntax is space-separated, so a
+# colon token is agent shorthand; if it wasn't one of the shortcuts above it
+# is untranslatable (e.g. `since:1h`).
+_COLON_TOKEN_RE = re.compile(r"^\w+:")
 _HIM_KEYWORDS = {"and", "or", "not", "from", "to", "subject", "body", "flag",
                  "before", "after", "date"}
 _HIM_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._@+\-]+$")
@@ -237,8 +241,14 @@ def translate_query(q: str | None) -> str | None | object:
         if _HIM_SAFE_TOKEN_RE.match(val):
             return f"{field} {val}"
         return TRANSLATE_DROP
-    # Already a himalaya expression? Pass through if every token is safe.
     tokens = s.split()
+    # Mixed queries ("from amazon since:1h", "foo since:1h"): any remaining
+    # colon-form token is untranslatable shorthand, and dropping just that
+    # token silently narrows what the caller asked for. Drop the WHOLE query
+    # — the bare-text fallback below must only apply to pure free text.
+    if any(_COLON_TOKEN_RE.match(t) for t in tokens):
+        return TRANSLATE_DROP
+    # Already a himalaya expression? Pass through if every token is safe.
     if all(t.lower() in _HIM_KEYWORDS or _HIM_SAFE_TOKEN_RE.match(t) for t in tokens):
         if any(t.lower() in _HIM_KEYWORDS for t in tokens):
             return s

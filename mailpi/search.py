@@ -235,7 +235,8 @@ ON CONFLICT(msg_key) DO UPDATE SET
   path=excluded.path, from_text=excluded.from_text, to_text=excluded.to_text,
   subject=excluded.subject, body=excluded.body, date_iso=excluded.date_iso,
   date_ts=excluded.date_ts, size_bytes=excluded.size_bytes, indexed_at=excluded.indexed_at,
-  mid=excluded.mid, content_hash=excluded.content_hash, arrival_ts=excluded.arrival_ts
+  mid=excluded.mid, content_hash=excluded.content_hash,
+  arrival_ts=COALESCE(excluded.arrival_ts, messages.arrival_ts)
 WHERE messages.account = excluded.account
 """
 
@@ -346,28 +347,43 @@ def _index_folders(
         for disk_folder, folder_dir in maildir.iter_folders(account):
             folders += 1
             wm_key = _watermark_key(account, disk_folder)
-            since = 0.0
+            tie_wm_key = wm_key + ":tie"
+            stored_wm = 0.0
+            stored_tie = None
             if since_watermark:
                 try:
-                    since = float(db.get_setting_global(wm_key) or 0.0)
+                    stored_wm = float(db.get_setting_global(wm_key) or 0.0)
                 except (TypeError, ValueError):
-                    since = 0.0
-                # Clock-step guard: the folder dir's mtime advances on every
-                # file create/rename. If it now sits BELOW the stored
-                # watermark, the wall clock jumped backwards after the last
-                # pass (RTC-less Pi + NTP step) and mail written during the
-                # step has mtimes the watermark filter would strand forever —
-                # silently breaking arrival windows. Rescan the folder from
-                # zero instead; upserts are idempotent and this is rare.
+                    stored_wm = 0.0
+                stored_tie = db.get_setting_global(tie_wm_key) or None
+            # Clock-step guard: Maildir deliveries create/rename files inside
+            # cur/ and new/ — the PARENT folder dir's mtime never moves — so
+            # compare the newest SUBDIR mtime against the watermark. If both
+            # subdirs sit below it, the wall clock jumped backwards after the
+            # last pass (RTC-less Pi + NTP step) and mail written during the
+            # step has mtimes the watermark filter would strand forever,
+            # silently breaking arrival windows. Rescan this folder from zero
+            # (upserts are idempotent, this is rare).
+            since = 0.0
+            if since_watermark and stored_wm > 0:
                 try:
-                    if since > 0 and folder_dir.stat().st_mtime < since - 1.0:
-                        log.warning(
-                            "index: %s/%s clock stepped backward (dir mtime below"
-                            " watermark) — full folder rescan", account, disk_folder,
-                        )
-                        since = 0.0
-                except OSError:
-                    pass
+                    newest_sub = max(
+                        (folder_dir / sub).stat().st_mtime
+                        for sub in ("cur", "new")
+                        if (folder_dir / sub).is_dir()
+                    )
+                except (OSError, ValueError):
+                    newest_sub = None
+                if newest_sub is not None and newest_sub < stored_wm - 1.0:
+                    log.warning(
+                        "index: %s/%s clock stepped backward (cur/new mtimes below"
+                        " watermark) — full folder rescan", account, disk_folder,
+                    )
+                else:
+                    # -1µs band so files at EXACTLY the watermark mtime (a
+                    # same-mtime tie group cut by a previous capped run) are
+                    # re-listed; the tie cursor below skips the already-done ones.
+                    since = max(0.0, stored_wm - 1e-6)
             entries = list(maildir.iter_messages(folder_dir, since_mtime=since))
             if since_watermark:
                 # Process oldest-first so a capped (max_files) run can advance
@@ -375,15 +391,24 @@ def _index_folders(
                 # iterdir() order and advancing to the max mtime *seen* used to
                 # skip every unprocessed older-mtime file forever whenever the
                 # cap stopped the scan mid-folder (a big sync batch): observed
-                # as tens of thousands of mails missing from the index.
-                entries.sort(key=lambda e: e[2])
+                # as tens of thousands of mails missing from the index. The
+                # key tiebreak makes same-mtime groups deterministic, so the
+                # tie cursor can resume inside one across passes.
+                entries.sort(key=lambda e: (e[2], e[0]))
             cut = None  # index of the first unprocessed entry, if capped
+            last_processed = None  # (maildir_key, mtime) of the last attempted entry
             pending = 0
             batch_start = 0  # first entry of the current (uncommitted) batch
             conn = db.connect()
             try:
                 conn.execute("BEGIN")
                 for i, (maildir_key, path, mtime) in enumerate(entries):
+                    if since_watermark and stored_tie and mtime == stored_wm \
+                            and maildir_key <= stored_tie:
+                        # Already processed in a previous capped pass that
+                        # stopped inside this same-mtime group — resume past it.
+                        continue
+                    last_processed = (maildir_key, mtime)
                     try:
                         ok = index_message(conn, account, disk_folder, maildir_key, path, mtime=mtime)
                     except sqlite3.OperationalError as exc:
@@ -395,6 +420,11 @@ def _index_folders(
                             account, disk_folder, path.name, len(entries) - i, exc,
                         )
                         cut = i
+                        # The busy entry i itself was NOT processed: resume
+                        # from the last committed boundary.
+                        last_processed = (
+                            (entries[i - 1][0], entries[i - 1][2]) if i > 0 else None
+                        )
                         try:
                             conn.execute("COMMIT")
                         except sqlite3.OperationalError:
@@ -404,6 +434,13 @@ def _index_folders(
                                 pass
                             indexed -= pending
                             cut = batch_start
+                            # Rollback: only batches committed BEFORE the open
+                            # one survived — walk the resume point back to the
+                            # last committed boundary.
+                            last_processed = (
+                                (entries[batch_start - 1][0], entries[batch_start - 1][2])
+                                if batch_start > 0 else None
+                            )
                         pending = 0
                         break
                     if ok:
@@ -450,24 +487,22 @@ def _index_folders(
             finally:
                 conn.close()
             # Advance the watermark only after the folder's writes committed,
-            # and never past a file this run did not process. On a capped stop
-            # the boundary must exclude mtime ties: files at entries[cut:] with
-            # the same mtime as the last processed file have to stay above the
-            # watermark (iter_messages skips mt <= watermark), so back off to
-            # the largest processed mtime strictly below the next unprocessed
-            # one.
-            if since_watermark and entries:
-                if cut is None or cut >= len(entries):
-                    new_wm = entries[-1][2]
-                else:
-                    next_mt = entries[cut][2]
-                    new_wm = since
-                    for j in range(cut - 1, -1, -1):
-                        if entries[j][2] < next_mt:
-                            new_wm = entries[j][2]
-                            break
-                if new_wm > since:
+            # and never past a file this run did not process. Files at EXACTLY
+            # the watermark mtime (a same-mtime burst group, possibly larger
+            # than the per-run cap) are re-listed via the 1µs band below the
+            # watermark, and a tie cursor records how far processing got —
+            # so such a group is neither re-processed forever (starvation)
+            # nor lost when a run stops inside it. Watermarks are monotonic
+            # (never rewind) except after a detected clock-step rescan, where
+            # everything was reprocessed from zero anyway.
+            if since_watermark and last_processed is not None:
+                last_key, last_mt = last_processed
+                new_wm = last_mt
+                advanced = new_wm > stored_wm
+                rescanned = since == 0.0 and stored_wm > 0.0
+                if advanced or rescanned:
                     db.set_setting_global(wm_key, repr(float(new_wm)))
+                db.set_setting_global(tie_wm_key, last_key)
             if stop:
                 break
     return {"indexed": indexed, "folders": folders, "skipped": False}
@@ -489,6 +524,7 @@ def _record_run(result: dict, started: float, error: str | None = None) -> None:
             "indexed": int(result.get("indexed", 0)),
             "folders": int(result.get("folders", 0)),
             "skipped": bool(result.get("skipped")),
+            "reason": result.get("reason"),
             "error": error,
         }
         db.set_setting_global(INDEX_RUN_KEY, _json.dumps(rec))
@@ -499,39 +535,65 @@ def _record_run(result: dict, started: float, error: str | None = None) -> None:
 def run_index_pass(*, record: bool = True) -> dict:
     """One bounded incremental pass over all real accounts (watermark-gated,
     capped at SEARCH_INDEX_MAX_PER_RUN). Used by the post-sync worker in the
-    web app and by `bin/mailpi-index --run-once` (the timer backstop) — the
-    pass itself is process-agnostic; callers provide the mutual exclusion."""
+    web app and by `bin/mailpi-index --run-once` (the timer backstop).
+
+    Takes the cross-process index lock (``config.INDEX_LOCK_PATH`` — the same
+    file systemd/mailpi-index.service flocks) so timer runs, the web worker,
+    and each other exclude instead of colliding on SQLite's busy timeout;
+    returns skipped when the lock is held."""
+    import fcntl
+
     started = time.time()
     if not config.SEARCH_ENABLED:
         result: dict = {"indexed": 0, "folders": 0, "skipped": True}
         if record:
             _record_run(result, started, error="search disabled")
         return result
-    from . import accounts as accounts_mod
 
+    lock_fh = None
     try:
-        names = accounts_mod.list_real_account_names()
-        result = _index_folders(
-            names,
-            since_watermark=True,
-            max_files=config.SEARCH_INDEX_MAX_PER_RUN,
-        )
-    except Exception as exc:
+        try:
+            config.INDEX_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+            lock_fh = open(config.INDEX_LOCK_PATH, "w")  # noqa: SIM115 — process lifetime
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            log.info("index pass: lock held (%s) — skipping", config.INDEX_LOCK_PATH)
+            result = {"indexed": 0, "folders": 0, "skipped": True,
+                      "reason": "index lock held by another process"}
+            if record:
+                _record_run(result, started)
+            return result
+        from . import accounts as accounts_mod
+
+        try:
+            names = accounts_mod.list_real_account_names()
+            result = _index_folders(
+                names,
+                since_watermark=True,
+                max_files=config.SEARCH_INDEX_MAX_PER_RUN,
+            )
+        except Exception as exc:
+            if record:
+                _record_run({"indexed": 0}, started, error=str(exc))
+            raise
         if record:
-            _record_run({"indexed": 0}, started, error=str(exc))
-        raise
-    if record:
-        _record_run(result, started)
-    if result.get("indexed"):
-        log.info("index pass: %d messages indexed", result["indexed"])
-    return result
+            _record_run(result, started)
+        if result.get("indexed"):
+            log.info("index pass: %d messages indexed", result["indexed"])
+        return result
+    finally:
+        if lock_fh is not None:
+            try:
+                fcntl.flock(lock_fh, fcntl.LOCK_UN)
+            finally:
+                lock_fh.close()
 
 
 def run_index_worker() -> dict:
     """Bounded incremental index pass for all real accounts. Safe to call from
     a background thread on every successful mbsync. No-op if disabled or if a
-    previous run is still in flight (in-process guard — external callers like
-    the systemd timer use the flock'd `--run-once` path instead)."""
+    previous run (in this process OR the timer's process — see
+    run_index_pass's flock) is still in flight."""
     global _worker_running
     if not config.SEARCH_ENABLED:
         return {"indexed": 0, "skipped": True}
@@ -750,11 +812,14 @@ def _resolve_window_value(value: str, *, now: int, end: bool = False) -> int | N
         to ``now - span``. ``end`` is deliberately ignored here: ``before:1h``
         means ``now - 1h``, not ``now - 1h + 1 day``.
 
-    Returns None only for an empty value (caller skips the token); raises
-    QueryFilterError for anything else unparseable — never a silent drop."""
+    Returns the epoch bound, or raises QueryFilterError for anything
+    unparseable — including empty values (a supplied-but-empty window is a
+    caller error, never a silent no-filter)."""
     v = (value or "").strip()
     if not v:
-        return None
+        raise QueryFilterError(
+            "empty date/window value (use YYYY-MM-DD or a span like 30m/2h/1d)"
+        )
     m = _DATE_RE.match(v)
     if m:
         import datetime as _dt
@@ -910,9 +975,11 @@ def search_messages(
         filters["account"] = account
     if folder:
         filters["folder"] = folder
-    if after:
+    # `is not None` (not truthiness): an explicitly supplied empty value is a
+    # caller error and must fail loud, not silently unfilter.
+    if after is not None:
         filters["after_ts"] = _resolve_window_value(after, now=now)
-    if before:
+    if before is not None:
         filters["before_ts"] = _resolve_window_value(before, now=now, end=True)
     if filters["after_ts"] is not None and filters["before_ts"] is None:
         filters["before_ts"] = now + 300  # implicit upper bound: double-bound the window
@@ -971,7 +1038,7 @@ def _resolve_path(path: str | None, account: str | None, disk_folder: str | None
         p = maildir.abs_path(path)
         try:
             rp = p.resolve()
-            if rp.is_file() and str(rp).startswith(str(root)):
+            if rp.is_file() and rp.is_relative_to(root):
                 return rp
         except OSError:
             pass
@@ -986,7 +1053,7 @@ def _resolve_path(path: str | None, account: str | None, disk_folder: str | None
                 try:
                     if f.is_file() and maildir.message_key(f.name) == maildir_key:
                         rp = f.resolve()
-                        if str(rp).startswith(str(root)):
+                        if rp.is_relative_to(root):
                             return rp
                 except OSError:
                     continue
@@ -1048,9 +1115,14 @@ def repair_index(*, batch: int = 2000, progress=None) -> dict:
       * NULL out poison ``date_ts``/``date_iso`` rows (<= 0 or > now+2d — the
         same clamp extract_index_fields applies to new rows; the year-2611
         rows that broke agent window filters);
-      * backfill ``arrival_ts`` from each row's .eml mtime where still NULL;
+      * backfill ``arrival_ts`` from each row's .eml mtime where still NULL
+        (resolved through the same path resolver as reads, so rows whose file
+        moved since indexing — new/ -> cur/ — are still found);
       * CREATE INDEX idx_messages_arrival_ts — deliberately not built in
-        db.migrate() (60s deploy health timeout on a big DB).
+        db.migrate() (60s deploy health timeout on a big DB). Note: the index
+        build holds SQLite's write lock for its duration (concurrent WRITERS
+        can hit busy_timeout; readers stay fine under WAL), so run this soon
+        after deploying and before search usage ramps up.
     """
     db.migrate()
     st = {"dates_repaired": 0, "arrival_backfilled": 0, "arrival_missing_file": 0,
@@ -1068,29 +1140,29 @@ def repair_index(*, batch: int = 2000, progress=None) -> dict:
                 (lo, hi, future),
             )
             st["dates_repaired"] += cur.rowcount or 0
-        # arrival backfill: stat() each unbackfilled row's .eml if it still
-        # resolves; a missing file keeps NULL (window filters fall back to
-        # date_ts for that row).
+        # arrival backfill: resolve each unbackfilled row's .eml (stored path
+        # first, then a folder rescan by key — survives new/->cur/ moves); a
+        # missing file keeps NULL (window filters fall back to date_ts).
         with db.get_conn() as conn:
             rows = conn.execute(
-                "SELECT id, path FROM messages WHERE arrival_ts IS NULL"
-                " AND id >= ? AND id < ?",
+                "SELECT id, account, disk_folder, maildir_key, path FROM messages"
+                " WHERE arrival_ts IS NULL AND id >= ? AND id < ?",
                 (lo, hi),
             ).fetchall()
         updates: list[tuple[int, int]] = []
         for r in rows:
             st["rows_scanned"] += 1
-            p = maildir.abs_path(r["path"])
-            if p is None:
+            if progress is not None and st["rows_scanned"] % 500 == 0:
+                progress(st["rows_scanned"], maildir.abs_path(r["path"]))
+            resolved = _resolve_path(r["path"], r["account"], r["disk_folder"],
+                                     r["maildir_key"])
+            if resolved is None:
                 st["arrival_missing_file"] += 1
                 continue
             try:
-                updates.append((int(p.stat().st_mtime), r["id"]))
+                updates.append((int(resolved.stat().st_mtime), r["id"]))
             except OSError:
                 st["arrival_missing_file"] += 1
-                continue
-            if progress is not None and st["rows_scanned"] % 500 == 0:
-                progress(st["rows_scanned"], p)
         if updates:
             with db.get_conn() as conn:
                 conn.executemany("UPDATE messages SET arrival_ts=? WHERE id=?", updates)

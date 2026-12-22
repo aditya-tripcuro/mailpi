@@ -80,7 +80,6 @@ def test_api_search_invalid_filter_is_422_unsupported_query(client, read_token):
 def test_api_index_status_requires_and_allows_read(client, fresh_db):
     r = client.get("/api/index-status")
     assert r.status_code == 401
-    tok = fresh_db  # noqa: F841 — isolation fixture
     from mailpi import tokens
 
     plaintext = tokens.mint(label="tests-read2", scope="read")["plaintext"]

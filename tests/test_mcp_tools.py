@@ -74,8 +74,8 @@ async def test_search_and_read_by_mid_tool_roundtrip(fresh_db, tmp_path):
     assert "Invoice" in (msg.get("subject") or "")
     assert msg["id"] == hit["mid"]
 
-    missing = await mcp_server.read_message_by_mid("m_zzzzzzzzzzzzzzzzzzzzzzzzzz")
-    assert missing.get("error") == "not_found"
+    with pytest.raises(ValueError, match="no on-disk copy resolves"):
+        await mcp_server.read_message_by_mid("m_zzzzzzzzzzzzzzzzzzzzzzzzzz")
 
 
 def test_index_status_tool(fresh_db):

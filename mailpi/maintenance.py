@@ -522,6 +522,8 @@ def index_status(*, refresh: bool = False) -> dict:
     import json as _json
 
     now = int(time.time())
+    cached_accounts = None
+    cached_at = None
     if not refresh:
         try:
             with db.get_conn() as conn:
@@ -529,8 +531,8 @@ def index_status(*, refresh: bool = False) -> dict:
             if raw:
                 cached = _json.loads(raw)
                 if now - int(cached.get("computed_at", 0)) < INDEX_STATUS_CACHE_TTL_S:
-                    cached["cached"] = True
-                    return cached
+                    cached_accounts = cached.get("accounts")
+                    cached_at = cached.get("computed_at")
         except (ValueError, TypeError, KeyError):
             pass
 
@@ -548,37 +550,41 @@ def index_status(*, refresh: bool = False) -> dict:
     except ValueError:
         last_run = None
 
-    # Watermark of the most recent incremental pass across all folders, as
-    # "files newer than this may be unindexed" reference for the estimate.
-    newest_wm = 0.0
-    with db.get_conn() as conn:
-        for row in conn.execute(
-            "SELECT key, value FROM settings WHERE key LIKE 'search_scan_ts:%'"
-        ).fetchall():
+    if cached_accounts is not None:
+        # Cheap reads stay live (a brand-new hook failure or worker crash must
+        # be visible immediately); only the expensive per-account INBOX
+        # directory scans are served from the cache.
+        per_account = cached_accounts
+    else:
+        per_account = []
+        for name in accounts_mod.list_real_account_names():
+            # Per-ACCOUNT INBOX watermark: comparing against a global max
+            # across all accounts/folders would let one current folder mask
+            # another account's stalled INBOX (estimate silently 0).
+            with db.get_conn() as conn:
+                wm_raw = db.get_setting(
+                    conn, f"search_scan_ts:{name}:INBOX")
             try:
-                newest_wm = max(newest_wm, float(row["value"] or 0.0))
+                acct_wm = float(wm_raw or 0.0)
             except (TypeError, ValueError):
-                continue
-
-    per_account = []
-    for name in accounts_mod.list_real_account_names():
-        stats = _inbox_stats(name, newer_than=newest_wm)
-        with db.get_conn() as conn:
-            newest_indexed = conn.execute(
-                "SELECT MAX(indexed_at) FROM messages WHERE account=?", (name,)
-            ).fetchone()[0]
-        acct = accounts_mod.get_account(name) or {}
-        per_account.append({
-            "name": name,
-            "status": acct.get("status"),
-            "last_synced_at": acct.get("last_synced_at"),
-            # estimate: INBOX files with mtime above the newest index
-            # watermark (not an exact unindexed count — flag moves and
-            # re-saves bump mtimes too)
-            "inbox_unindexed_estimate": stats["newer_than"],
-            "inbox_newest_file_ts": stats["newest_mtime"],
-            "newest_indexed_at": newest_indexed,
-        })
+                acct_wm = 0.0
+            stats = _inbox_stats(name, newer_than=acct_wm)
+            with db.get_conn() as conn:
+                newest_indexed = conn.execute(
+                    "SELECT MAX(indexed_at) FROM messages WHERE account=?", (name,)
+                ).fetchone()[0]
+            acct = accounts_mod.get_account(name) or {}
+            per_account.append({
+                "name": name,
+                "status": acct.get("status"),
+                "last_synced_at": acct.get("last_synced_at"),
+                # estimate: INBOX files with mtime above this account's INBOX
+                # watermark (not an exact unindexed count — flag moves and
+                # re-saves bump mtimes too)
+                "inbox_unindexed_estimate": stats["newer_than"],
+                "inbox_newest_file_ts": stats["newest_mtime"],
+                "newest_indexed_at": newest_indexed,
+            })
 
     report = {
         "computed_at": now,
@@ -587,9 +593,15 @@ def index_status(*, refresh: bool = False) -> dict:
         "sync_hook_last_error": _sync_hook_last_error(),
         "accounts": per_account,
     }
-    try:
-        with db.get_conn() as conn:
-            db.set_setting(conn, INDEX_STATUS_CACHE_KEY, _json.dumps(report))
-    except Exception:  # noqa: BLE001 — cache is best-effort
-        pass
+    if cached_at is not None:
+        report["accounts_cached"] = True
+        report["accounts_cached_at"] = cached_at
+    else:
+        try:
+            with db.get_conn() as conn:
+                db.set_setting(conn, INDEX_STATUS_CACHE_KEY, _json.dumps({
+                    "computed_at": now, "accounts": per_account,
+                }))
+        except Exception:  # noqa: BLE001 — cache is best-effort
+            pass
     return report
