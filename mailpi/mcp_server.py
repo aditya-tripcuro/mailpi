@@ -4,14 +4,165 @@ Exposes the same operations as the HTTP API as MCP tools so that Claude Code,
 Claude Desktop, Codex CLI, Gemini CLI, Cursor, Windsurf, etc. can drive mail
 over an SSH stdio transport. Tool bodies are intentionally thin — all real
 work lives in mailpi.accounts / mailpi.himalaya / mailpi.api.mail.
+
+AUTH: every tool requires a bearer token validated against the same
+``api_tokens`` table the HTTP API uses (mint: ``bin/mailpi-token mint <label>
+<read|write>``). The secret is read per call from ``MAILPI_MCP_TOKEN`` env or
+``config.MCP_AGENT_TOKEN_PATH`` (default ``~/.config/mailpi/agent.token``,
+chmod 600 — a group/world-readable file is refused). Revocation/expiry takes
+effect mid-session (no per-call caching). Scopes: read tools need ``read``,
+mailbox/entity mutations need ``write``. Every call — success, tool error, or
+rejected token — lands in ``api_audit`` (method ``MCP``), the same trail the
+HTTP surface writes. Diagnostics go to stderr ONLY: stdout is the JSON-RPC
+channel.
 """
+
+import functools
+import inspect
+import os
+import sys
+from datetime import datetime, timezone
 
 from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("mailpi")
 
+# Tool → required token scope. Write tools mutate the mailbox (send/draft/
+# flag/move) or the entity store; everything else is read-only.
+TOOL_SCOPES: dict[str, str] = {}
+
+
+class McpAuthError(RuntimeError):
+    """Raised inside a tool when the caller's token is missing or rejected.
+    FastMCP surfaces the message to the agent as a tool error."""
+
+
+def _diag(msg: str) -> None:
+    """Stderr-only diagnostics — never stdout (JSON-RPC channel)."""
+    print(f"[mailpi-mcp] {msg}", file=sys.stderr)
+
+
+def _presented_token() -> str | None:
+    """The caller's token secret: env first, then the 0600 agent token file.
+    Read per call so a rotated file takes effect without restarting clients.
+    Never returns the secret to logs or error messages."""
+    from mailpi import config
+
+    secret = (os.environ.get("MAILPI_MCP_TOKEN") or "").strip()
+    if secret:
+        return secret
+    p = config.MCP_AGENT_TOKEN_PATH
+    try:
+        st = p.stat()
+    except OSError:
+        return None
+    if st.st_mode & 0o077:
+        _diag(
+            f"agent token file {p} is group/world-readable "
+            f"({oct(st.st_mode & 0o777)}) — refusing it; chmod 600"
+        )
+        return None
+    try:
+        return p.read_text().strip() or None
+    except OSError as exc:
+        _diag(f"agent token file {p} unreadable: {exc}")
+        return None
+
+
+def _audit(label: str | None, tool: str, status: int) -> None:
+    """One api_audit row per tool call — best-effort, matching the HTTP
+    middleware's stance (a busy DB must not break the call it describes)."""
+    from mailpi import db
+
+    try:
+        db.record_api_audit(
+            token_label=label,
+            method="MCP",
+            path=f"mcp:{tool}",
+            status=int(status),
+            at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _authenticate(scope: str, tool: str) -> dict:
+    from mailpi import config, tokens
+
+    secret = _presented_token()
+    if not secret:
+        _audit(None, tool, 401)
+        raise McpAuthError(
+            "no agent token available. Mint one on the Pi with "
+            "`bin/mailpi-token mint <label> <read|write>`, then either set "
+            "MAILPI_MCP_TOKEN in this MCP client's config (do NOT put it on "
+            "an ssh command line — process lists leak it) or write the "
+            f"plaintext to {config.MCP_AGENT_TOKEN_PATH} with chmod 600."
+        )
+    try:
+        view = tokens.validate_secret(secret, scope)
+    except tokens.TokenRejected as exc:
+        status = 403 if exc.code == "insufficient_scope" else 401
+        _audit(None, tool, status)
+        if exc.code == "insufficient_scope":
+            raise McpAuthError(
+                f"tool '{tool}' requires write scope and the presented token "
+                "is read-only. Mint a write-scoped token for send/flag/move/"
+                "entity edits — keep day-to-day triage clients read-only."
+            ) from exc
+        raise McpAuthError(f"{exc.reason} ({exc.code})") from exc
+    return view
+
+
+def _auth(scope: str):
+    """Per-call token enforcement + audit for MCP tools.
+
+    Preserves the wrapped function's exact signature (``__signature__``) so
+    FastMCP's schema generation is unaffected, and supports both the async
+    mail tools and the sync entity/ops tools."""
+
+    def deco(fn):
+        TOOL_SCOPES[fn.__name__] = scope
+        sig = inspect.signature(fn)
+
+        def _guard():
+            return _authenticate(scope, fn.__name__)
+
+        if inspect.iscoroutinefunction(fn):
+
+            @functools.wraps(fn)
+            async def awrapper(*args, **kwargs):
+                view = _guard()
+                try:
+                    result = await fn(*args, **kwargs)
+                except Exception:
+                    _audit(view["label"], fn.__name__, 500)
+                    raise
+                _audit(view["label"], fn.__name__, 200)
+                return result
+
+            awrapper.__signature__ = sig
+            return awrapper
+
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            view = _guard()
+            try:
+                result = fn(*args, **kwargs)
+            except Exception:
+                _audit(view["label"], fn.__name__, 500)
+                raise
+            _audit(view["label"], fn.__name__, 200)
+            return result
+
+        wrapper.__signature__ = sig
+        return wrapper
+
+    return deco
+
 
 @mcp.tool()
+@_auth("read")
 async def list_accounts() -> list[dict]:
     """List configured mail accounts (no secrets)."""
     from mailpi import accounts
@@ -20,6 +171,7 @@ async def list_accounts() -> list[dict]:
 
 
 @mcp.tool()
+@_auth("read")
 async def list_envelopes(
     account: str,
     folder: str = "INBOX",
@@ -27,27 +179,34 @@ async def list_envelopes(
     size: int = 50,
     query: str | None = None,
 ) -> list[dict]:
-    """List recent envelopes in an account+folder, newest first.
+    """Browse recent envelopes in one account+folder, newest first.
 
-    `query` filters by himalaya's grammar: space-separated conditions joined by
-    `and`/`or`/`not` — `from <pat>`, `to <pat>`, `subject <pat>`, `body <pat>`,
-    `flag <flag>`, `date <yyyy-mm-dd>`, `before <yyyy-mm-dd>`, `after
-    <yyyy-mm-dd>`. Examples: `from amazon`, `after 2026-05-16`,
-    `after 2026-05-16 and before 2026-05-18`.
-
-    himalaya dates are day-granular and there is NO relative-time filter — for
-    any time-window question use `search_messages` instead (it supports
-    `since:30m`/`since:1h` and reports `filters_applied`). Caution: an
-    untranslatable `query` (e.g. `since:"1h"`) currently degrades to an
-    UNFILTERED newest-N listing, so its `date` fields are NOT evidence that a
-    window was applied — never conclude "no new mail" from this tool.
+    BROWSING ONLY — do not filter with `query`. Any non-empty query raises an
+    error telling you to use `search_messages` instead, for two reasons:
+    himalaya's grammar is day-granular (no `since:1h`), and filtered envelope
+    listing falls back to a live-IMAP round trip that hangs on Gmail accounts.
+    For "what arrived recently" / sender / subject / full-text questions use
+    `search_messages` (spans accounts, arrival-based windows, `filters_applied`
+    verification, durable `mid` for follow-up reads). Untranslatable queries
+    raise a clear error — they never silently return unfiltered newest-N.
     """
+    if query:
+        from mailpi import himalaya
+
+        raise himalaya.UnsupportedQueryError(
+            f"list_envelopes does not accept queries ({query!r}): day-granular "
+            "grammar only, and filtered listing falls back to a hang-prone "
+            "live-IMAP round trip. Use search_messages — it supports since:30m/"
+            "since:1h arrival windows, from:/to:/subject:/body: scopes, and "
+            "returns durable mids for read_message_by_mid."
+        )
     from mailpi import himalaya
 
     return await himalaya.list_envelopes(account, folder, page, size, query)
 
 
 @mcp.tool()
+@_auth("read")
 async def search_messages(
     query: str,
     account: str | None = None,
@@ -96,6 +255,7 @@ async def search_messages(
 
 
 @mcp.tool()
+@_auth("read")
 async def read_message_by_mid(mid: str) -> dict:
     """Read a single message by its durable id (`mid` from a search hit).
     Reliable across index rebuilds and folder moves — prefer this over
@@ -113,6 +273,7 @@ async def read_message_by_mid(mid: str) -> dict:
 
 
 @mcp.tool()
+@_auth("read")
 async def read_message(
     account: str,
     message_id: str,
@@ -127,6 +288,7 @@ async def read_message(
 
 
 @mcp.tool()
+@_auth("write")
 async def send_message(
     account: str,
     to: list[str] | str,
@@ -141,6 +303,7 @@ async def send_message(
 
 
 @mcp.tool()
+@_auth("write")
 async def save_draft(
     account: str,
     to: list[str] | str,
@@ -155,6 +318,7 @@ async def save_draft(
 
 
 @mcp.tool()
+@_auth("write")
 async def flag_message(
     account: str,
     message_id: str,
@@ -169,6 +333,7 @@ async def flag_message(
 
 
 @mcp.tool()
+@_auth("write")
 async def move_message(
     account: str,
     message_id: str,
@@ -188,6 +353,7 @@ async def move_message(
 
 
 @mcp.tool()
+@_auth("read")
 def get_entity(name: str) -> dict | None:
     """Look up an entity profile (person, org, other) by canonical name or any alias."""
     from mailpi import entities
@@ -196,6 +362,7 @@ def get_entity(name: str) -> dict | None:
 
 
 @mcp.tool()
+@_auth("read")
 def search_entities(query: str, limit: int = 10) -> list[dict]:
     """Substring-search entities across canonical name, aliases, and free notes."""
     from mailpi import entities
@@ -204,6 +371,7 @@ def search_entities(query: str, limit: int = 10) -> list[dict]:
 
 
 @mcp.tool()
+@_auth("write")
 def upsert_entity(
     name: str,
     kind: str,
@@ -228,6 +396,7 @@ def upsert_entity(
 
 
 @mcp.tool()
+@_auth("write")
 def link_entity_to_message(
     name: str, account: str, message_id: str, role: str | None = None
 ) -> dict:
@@ -238,6 +407,7 @@ def link_entity_to_message(
 
 
 @mcp.tool()
+@_auth("read")
 def get_entities_in_message(account: str, message_id: str) -> list[dict]:
     """Reverse lookup: list every entity profile linked to a given message."""
     from mailpi import entities
@@ -246,6 +416,7 @@ def get_entities_in_message(account: str, message_id: str) -> list[dict]:
 
 
 @mcp.tool()
+@_auth("write")
 def delete_entity(name: str) -> dict:
     """Delete an entity profile (cascades to its aliases and mentions). Resolves by canonical name or alias."""
     from mailpi import entities
@@ -260,6 +431,7 @@ def delete_entity(name: str) -> dict:
 
 
 @mcp.tool()
+@_auth("read")
 def health() -> dict:
     """Workstation health: version, uptime, per-account sync status, DB size
     and fragmentation, disk free, webhook queue depth, LLM spend today."""
@@ -295,6 +467,7 @@ def health() -> dict:
 
 
 @mcp.tool()
+@_auth("read")
 def storage_report(fresh_du: bool = False) -> dict:
     """Detailed storage breakdown: per-account Maildir sizes, largest SQLite
     tables, WAL size, how much a VACUUM would reclaim. fresh_du=True
@@ -305,6 +478,7 @@ def storage_report(fresh_du: bool = False) -> dict:
 
 
 @mcp.tool()
+@_auth("read")
 def index_status(refresh: bool = False) -> dict:
     """Search-index freshness — check this BEFORE trusting windowed searches
     ("last hour" etc.). An unindexed message is invisible to every search tool.

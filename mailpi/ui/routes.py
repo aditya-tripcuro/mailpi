@@ -1122,6 +1122,11 @@ async def inbox_index(
                     e for e in envelopes_view if str(e.get("id") or "") in allowed_ids
                 ]
             has_more = len(envelopes_view) >= _PAGE_SIZE
+        except himalaya.UnsupportedQueryError as e:
+            # Defense in depth: the drop pre-check above should make this
+            # unreachable, but a query must never degrade silently or 500.
+            envelopes_view = []
+            inbox_error = f"That search query can't be applied here: {e}"
         except himalaya.HimalayaError as e:
             envelopes_view = []
             inbox_error = _friendly_mail_error(e)
@@ -1291,6 +1296,8 @@ async def inbox_envelopes(
         raw = await himalaya.list_envelopes(
             account=account, folder=folder, page=page, size=_PAGE_SIZE, query=translated_q
         )
+    except himalaya.UnsupportedQueryError as e:
+        raise HTTPException(status_code=422, detail=f"unsupported query: {e}")
     except himalaya.HimalayaError as e:
         raise HTTPException(status_code=502, detail=_himalaya_detail(e))
     if threaded and _is_gmail_selected(account):

@@ -125,6 +125,13 @@ async def list_envelopes(
             query=q,
             with_thrid=threaded,
         )
+    except himalaya.UnsupportedQueryError as exc:
+        # Fail loud with a dedicated envelope code — an untranslatable filter
+        # must never silently return an unfiltered newest-N listing.
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"error": "unsupported_query", "detail": str(exc)},
+        ) from exc
     except himalaya.HimalayaError as exc:
         raise _himalaya_502(exc) from exc
 

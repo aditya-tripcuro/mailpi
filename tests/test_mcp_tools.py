@@ -1,11 +1,13 @@
 """MCP server tool surface: registration, schemas, and the durable-id /
-freshness tool round-trips. (Token auth on these tools is Phase 2 and gets
-its own module; this file pins the Phase-1 contract.)"""
+freshness tool round-trips. Token auth has its own module (test_mcp_auth.py);
+these tests present a valid read token so they exercise the tool bodies."""
 import asyncio
+
+import pytest
 
 from email.message import EmailMessage
 
-from mailpi import mcp_server
+from mailpi import mcp_server, tokens
 
 EXPECTED_TOOLS = {
     "list_accounts", "list_envelopes", "search_messages", "read_message",
@@ -14,6 +16,17 @@ EXPECTED_TOOLS = {
     "link_entity_to_message", "get_entities_in_message", "delete_entity",
     "health", "storage_report", "index_status",
 }
+
+
+@pytest.fixture(autouse=True)
+def _present_read_token(fresh_db, monkeypatch, tmp_path):
+    from mailpi import config
+
+    monkeypatch.delenv("MAILPI_MCP_TOKEN", raising=False)
+    monkeypatch.setattr(config, "MCP_AGENT_TOKEN_PATH", tmp_path / "cfg" / "agent.token")
+    monkeypatch.setenv("MAILPI_MCP_TOKEN",
+                       tokens.mint(label="tools-test", scope="read")["plaintext"])
+    yield
 
 
 def test_all_tools_registered_with_valid_schemas():

@@ -15,6 +15,16 @@ SESSION_COOKIE = os.environ.get("MAILPI_SESSION_COOKIE", "mailpi_session")
 CSRF_COOKIE = "mailpi_csrf"
 SESSION_MAX_AGE = 60 * 60 * 24 * 30
 
+# Agent/automation bearer token for the stdio MCP server (mailpi.mcp_server).
+# The file only DELIVERS the secret to spawned clients; every call is
+# validated against the api_tokens table (mint with `bin/mailpi-token`), so a
+# token can be one-per-agent and revoked independently. Keep the file 0600 —
+# the server refuses a group/world-readable one.
+MCP_AGENT_TOKEN_PATH = Path(
+    os.environ.get("MAILPI_MCP_TOKEN_FILE")
+    or Path.home() / ".config" / "mailpi" / "agent.token"
+)
+
 # Plan §2.5.5 (write side): staging dir for compose-modal attachments before
 # send. One subdirectory per draft id; files named ``<attachment_id>__<name>``
 # so the original filename round-trips even when stripped from URLs.

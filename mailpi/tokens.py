@@ -144,3 +144,80 @@ def gc_expired() -> int:
             (_now_iso(),),
         )
         return cur.rowcount or 0
+
+
+class TokenRejected(Exception):
+    """A presented bearer token failed validation for the requested scope.
+
+    ``code`` is one of: ``missing`` (no token presented), ``invalid``,
+    ``expired``, ``insufficient_scope``. The message never echoes the
+    presented secret."""
+
+    def __init__(self, reason: str, code: str = "invalid"):
+        self.reason = reason
+        self.code = code
+        super().__init__(reason)
+
+
+_LAST_USED_MIN_INTERVAL_S = 60
+
+
+def validate_secret(token: str, scope: str = "read") -> dict:
+    """Validate a presented token secret for an MCP stdio caller.
+
+    Same SHA-256-lookup / expiry-purge / scope semantics as the HTTP
+    ``auth.bearer_required`` path, but deliberately a separate implementation
+    rather than an extraction, so the live HTTP surface keeps its exact
+    behavior (rate limiting, bootstrap-token consumption, label-before-
+    ratelimit audit ordering) untouched:
+
+    * no rate limiting — the caller is a local spawn trusted by position;
+    * bootstrap tokens are NEVER accepted here (bootstrap is the HTTP
+      onboarding flow, single-use by design);
+    * ``last_used_at`` is bumped at most once a minute per token — cron agents
+      poll frequently and the 10k-row audit/usage budget shouldn't churn on
+      bookkeeping;
+    * the bookkeeping write is best-effort (a busy DB must not fail a valid
+      read).
+
+    Validates on EVERY call, so revocation or expiry takes effect inside a
+    long-lived stdio session without restarting the client.
+
+    Returns the token view dict. Raises TokenRejected otherwise.
+    """
+    import sqlite3 as _sq
+
+    if scope not in VALID_SCOPES:
+        raise ValueError(f"invalid scope: {scope!r}")
+    if not token:
+        raise TokenRejected("no token presented", "missing")
+    digest = hash_token(token)
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT token_hash, label, scope, created_at, last_used_at, expires_at, note"
+            " FROM api_tokens WHERE token_hash=?",
+            (digest,),
+        ).fetchone()
+        if row is None or row["label"] == "bootstrap":
+            raise TokenRejected("invalid token", "invalid")
+        expires_at = row["expires_at"]
+        if expires_at is not None and expires_at <= _now_iso():
+            conn.execute("DELETE FROM api_tokens WHERE token_hash=?", (digest,))
+            raise TokenRejected("token expired", "expired")
+        if scope == "write" and row["scope"] != "write":
+            raise TokenRejected(
+                "token scope insufficient: write required (mint a write-scoped "
+                "token, or use a read-only flow)", "insufficient_scope"
+            )
+        try:
+            cutoff = (
+                datetime.now(timezone.utc) - timedelta(seconds=_LAST_USED_MIN_INTERVAL_S)
+            ).isoformat(timespec="seconds")
+            if not row["last_used_at"] or row["last_used_at"] < cutoff:
+                conn.execute(
+                    "UPDATE api_tokens SET last_used_at=? WHERE token_hash=?",
+                    (_now_iso(), digest),
+                )
+        except _sq.OperationalError:
+            pass  # best-effort bookkeeping under lock contention
+        return _token_view(row)

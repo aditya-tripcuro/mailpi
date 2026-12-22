@@ -1,0 +1,224 @@
+"""MCP stdio token auth (Phase 2): per-call bearer validation, scope matrix
+across sync AND async tools, mid-session revocation, token-file handling, and
+the api_audit trail. Covers the review requirement that every one of the 18
+tools is decorated and enforced."""
+import asyncio
+import inspect
+
+import pytest
+
+from email.message import EmailMessage
+
+from mailpi import mcp_server, tokens
+
+
+@pytest.fixture(autouse=True)
+def _no_env_token(monkeypatch, tmp_path):
+    """Baseline: no env token, and the default agent-token file pointed at an
+    isolated path that does not exist."""
+    from mailpi import config
+
+    monkeypatch.delenv("MAILPI_MCP_TOKEN", raising=False)
+    monkeypatch.setattr(config, "MCP_AGENT_TOKEN_PATH", tmp_path / "cfg" / "agent.token")
+    yield
+
+
+@pytest.fixture()
+def read_token(fresh_db):
+    return tokens.mint(label="agent-read", scope="read")["plaintext"]
+
+
+@pytest.fixture()
+def write_token(fresh_db):
+    return tokens.mint(label="agent-write", scope="write")["plaintext"]
+
+
+def _index_one(fresh_db, tmp_path):
+    from mailpi import search
+
+    m = EmailMessage()
+    m["Subject"] = "Auth fixture mail"
+    m["From"] = "a@b.com"
+    m["To"] = "me@x.com"
+    m["Message-ID"] = "<auth1@x>"
+    m["Date"] = "Sat, 02 May 2026 10:00:00 +0000"
+    m.set_content("mcp-auth-body")
+    p = tmp_path / "Mail" / "Work" / "INBOX" / "cur"
+    p.mkdir(parents=True, exist_ok=True)
+    p = p / "1.a,U=5:2,S"
+    p.write_bytes(m.as_bytes())
+    conn = fresh_db.connect()
+    assert search.index_message(conn, "Work", "INBOX", "1.a,U=5", p)
+    conn.close()
+
+
+# --- registration completeness -----------------------------------------------
+
+
+def test_every_registered_tool_is_scoped():
+    tools = asyncio.run(mcp_server.mcp.list_tools())
+    names = {t.name for t in tools}
+    assert names <= set(mcp_server.TOOL_SCOPES), (
+        "undecorated MCP tools would bypass token auth: "
+        f"{names - set(mcp_server.TOOL_SCOPES)}"
+    )
+    assert set(mcp_server.TOOL_SCOPES) == names  # no stale scope entries
+    assert len(mcp_server.TOOL_SCOPES) == 18
+    write = {n for n, s in mcp_server.TOOL_SCOPES.items() if s == "write"}
+    assert {"send_message", "save_draft", "flag_message", "move_message",
+            "upsert_entity", "link_entity_to_message", "delete_entity"} == write
+
+
+def test_decorators_preserve_schemas_for_sync_and_async_tools():
+    """functools.wraps + __signature__ must keep FastMCP schema generation
+    working for both the async mail tools and the sync entity/ops tools."""
+    tools = {t.name: t for t in asyncio.run(mcp_server.mcp.list_tools())}
+    for name in ("search_messages", "upsert_entity", "index_status", "health"):
+        schema = tools[name].inputSchema
+        assert schema.get("type") == "object", name
+    assert "query" in tools["search_messages"].inputSchema.get("properties", {})
+    assert "name" in tools["upsert_entity"].inputSchema.get("properties", {})
+
+
+# --- refusal paths ------------------------------------------------------------
+
+
+def test_no_token_configured_refused_with_setup_guidance(read_token, fresh_db):
+    # read_token exists in the DB but nothing presents it.
+    with pytest.raises(mcp_server.McpAuthError, match="bin/mailpi-token"):
+        asyncio.run(mcp_server.search_messages("x"))
+    with pytest.raises(mcp_server.McpAuthError, match="bin/mailpi-token"):
+        mcp_server.get_entity("someone")  # sync tool, same refusal
+
+
+def test_invalid_and_bootstrap_tokens_rejected(fresh_db, monkeypatch):
+    monkeypatch.setenv("MAILPI_MCP_TOKEN", "not-a-real-token")
+    with pytest.raises(mcp_server.McpAuthError, match="invalid token"):
+        asyncio.run(mcp_server.list_accounts())
+
+    boot = tokens.mint(label="bootstrap", scope="write")["plaintext"]
+    monkeypatch.setenv("MAILPI_MCP_TOKEN", boot)
+    with pytest.raises(mcp_server.McpAuthError, match="invalid token"):
+        asyncio.run(mcp_server.list_accounts())  # bootstrap never valid over MCP
+
+
+def test_expired_token_rejected_and_purged(fresh_db, monkeypatch):
+    tok = tokens.mint(label="expiring", scope="read", ttl_seconds=3600)["plaintext"]
+    with fresh_db.get_conn() as conn:
+        conn.execute(
+            "UPDATE api_tokens SET expires_at='2000-01-01T00:00:00+00:00'"
+            " WHERE label='expiring'"
+        )
+    monkeypatch.setenv("MAILPI_MCP_TOKEN", tok)
+    with pytest.raises(mcp_server.McpAuthError, match="expired"):
+        asyncio.run(mcp_server.list_accounts())
+    with fresh_db.get_conn() as conn:
+        left = conn.execute(
+            "SELECT COUNT(*) FROM api_tokens WHERE label='expiring'"
+        ).fetchone()[0]
+    assert left == 0  # opportunistically purged, like the HTTP path
+
+
+def test_read_token_cannot_call_write_tools(write_token, read_token, monkeypatch, fresh_db):
+    monkeypatch.setenv("MAILPI_MCP_TOKEN", read_token)
+    with pytest.raises(mcp_server.McpAuthError, match="write scope"):
+        asyncio.run(mcp_server.flag_message("Work", "5", "seen", True))
+    with pytest.raises(mcp_server.McpAuthError, match="write scope"):
+        mcp_server.delete_entity("someone")
+
+    # A write token passes auth for the same tools (scope check, not the tool
+    # body — flag_message here runs against a nonexistent message and fails
+    # downstream, which proves the auth layer let it through).
+    monkeypatch.setenv("MAILPI_MCP_TOKEN", write_token)
+    with pytest.raises(Exception) as ei:
+        asyncio.run(mcp_server.flag_message("nosuchacct", "1", "seen", True))
+    assert not isinstance(ei.value, mcp_server.McpAuthError)
+
+
+def test_file_token_source_used_when_env_absent(read_token, fresh_db, monkeypatch, tmp_path):
+    from mailpi import config
+
+    monkeypatch.delenv("MAILPI_MCP_TOKEN", raising=False)
+    token_file = tmp_path / "cfg" / "agent.token"
+    token_file.parent.mkdir(parents=True)
+    token_file.write_text(read_token + "\n")
+    token_file.chmod(0o600)
+    monkeypatch.setattr(config, "MCP_AGENT_TOKEN_PATH", token_file)
+    _index_one(fresh_db, tmp_path)
+    res = asyncio.run(mcp_server.search_messages("mcp-auth-body"))
+    assert res["total"] == 1
+
+
+def test_loose_file_perms_refused(read_token, fresh_db, monkeypatch, tmp_path):
+    from mailpi import config
+
+    monkeypatch.delenv("MAILPI_MCP_TOKEN", raising=False)
+    token_file = tmp_path / "cfg" / "agent.token"
+    token_file.parent.mkdir(parents=True)
+    token_file.write_text(read_token)
+    token_file.chmod(0o644)
+    monkeypatch.setattr(config, "MCP_AGENT_TOKEN_PATH", token_file)
+    with pytest.raises(mcp_server.McpAuthError, match="no agent token"):
+        asyncio.run(mcp_server.list_accounts())
+
+
+def test_revocation_takes_effect_mid_session(read_token, fresh_db, monkeypatch):
+    monkeypatch.setenv("MAILPI_MCP_TOKEN", read_token)
+    asyncio.run(mcp_server.list_accounts())  # works
+    assert tokens.revoke_label("agent-read") == 1
+    with pytest.raises(mcp_server.McpAuthError, match="invalid token"):
+        asyncio.run(mcp_server.list_accounts())  # same process, no restart
+
+
+def test_invalid_filter_values_refused(read_token, fresh_db, monkeypatch):
+    monkeypatch.setenv("MAILPI_MCP_TOKEN", read_token)
+    with pytest.raises(ValueError):
+        asyncio.run(mcp_server.search_messages("x since:zzz"))
+
+
+def test_list_envelopes_query_refused(read_token, fresh_db, monkeypatch):
+    """The MCP envelope tool refuses ALL queries — browsing only, no silent
+    unfiltered degradation, no live-IMAP fallback."""
+    monkeypatch.setenv("MAILPI_MCP_TOKEN", read_token)
+    with pytest.raises(Exception, match="search_messages"):
+        asyncio.run(mcp_server.list_envelopes("Work", query="from amazon"))
+    with pytest.raises(Exception, match="search_messages"):
+        asyncio.run(mcp_server.list_envelopes("Work", query="since:1h"))
+
+
+def test_himalaya_drop_raises_instead_of_degrading(monkeypatch):
+    """The shared entry point raises before cache/backend for a dropped query."""
+    from mailpi import himalaya
+
+    with pytest.raises(himalaya.UnsupportedQueryError):
+        asyncio.run(himalaya.list_envelopes("Work", query="since:1h"))
+
+
+# --- audit trail ---------------------------------------------------------------
+
+
+def test_audit_rows_record_success_and_rejections(fresh_db, monkeypatch):
+    monkeypatch.setenv("MAILPI_MCP_TOKEN", "bogus")
+    with pytest.raises(mcp_server.McpAuthError):
+        asyncio.run(mcp_server.list_accounts())
+
+    tok = tokens.mint(label="audited", scope="read")["plaintext"]
+    monkeypatch.setenv("MAILPI_MCP_TOKEN", tok)
+    asyncio.run(mcp_server.list_accounts())
+
+    monkeypatch.setenv("MAILPI_MCP_TOKEN", tok)
+    with pytest.raises(mcp_server.McpAuthError, match="write scope"):
+        asyncio.run(mcp_server.send_message("Work", to="x@y", subject="s", body="b"))
+
+    with fresh_db.get_conn() as conn:
+        rows = conn.execute(
+            "SELECT path, status, token_label FROM api_audit WHERE method='MCP'"
+            " ORDER BY id"
+        ).fetchall()
+    assert [(r["path"], r["status"]) for r in rows] == [
+        ("mcp:list_accounts", 401),
+        ("mcp:list_accounts", 200),
+        ("mcp:send_message", 403),
+    ]
+    assert rows[1]["token_label"] == "audited"
+    assert rows[0]["token_label"] is None  # rejected: no trusted identity

@@ -192,6 +192,14 @@ async def list_folders(account: str) -> list[dict]:
 
 TRANSLATE_DROP = object()  # sentinel: query was non-empty but untranslatable
 
+
+class UnsupportedQueryError(Exception):
+    """An envelope query himalaya's filter grammar cannot express (relative
+    windows, colon syntax, unknown fields). Raised INSTEAD of silently
+    degrading to an unfiltered newest-N listing — the 2026-10-22 incident
+    where `query:"1h"` returned mail back to March while reading as a filtered
+    result is exactly what this prevents."""
+
 _Q_DATE_RE = re.compile(r"^(before|after)\s*:\s*(\d{4}-\d{2}-\d{2})$", re.IGNORECASE)
 _Q_FIELD_RE = re.compile(r"^(from|to|subject|body|flag)\s*:\s*(\S.*)$", re.IGNORECASE)
 _HIM_KEYWORDS = {"and", "or", "not", "from", "to", "subject", "body", "flag",
@@ -262,22 +270,35 @@ async def list_envelopes(
     participant heuristic — see ``group_by_thread``.
     """
     key = (account, folder, int(page), int(size), query or "", bool(with_thrid))
+    # Fail loud BEFORE the cache or either backend sees the query: an
+    # untranslatable filter must never degrade to an unfiltered listing (the
+    # UI short-circuits earlier via its own drop check; the API maps this to
+    # a 422 envelope; the MCP tool surfaces it as a tool error).
+    translated = translate_query(query)
+    if translated is TRANSLATE_DROP:
+        raise UnsupportedQueryError(
+            f"envelope listing cannot express query {query!r}: himalaya's "
+            "grammar is day-granular with no relative-time filter. Use "
+            "search_messages instead — it full-text-searches every "
+            "account/folder and supports arrival windows like since:30m / "
+            "since:1h plus from:/to:/subject:/body: scopes."
+        )
     if _ENVCACHE_TTL > 0:
         hit = _envcache.get(key)
         if hit is not None and (time.monotonic() - hit[0]) < _ENVCACHE_TTL:
             return copy.deepcopy(hit[1])
     # Local-index fast path (Gmail accounts): serve envelopes from the mbsync
     # mirror via SQLite instead of a live IMAP round-trip. Returns None when it
-    # can't (untranslatable query) — then fall through to live IMAP below.
+    # can't (any non-empty query — the mirror scan reads filenames only) —
+    # then fall through to live IMAP below.
     from . import indexmail
     if indexmail.is_index_backed(account):
-        translated_idx = translate_query(query) if query else None
         # scandir of e.g. a 50k-file INBOX/new + sort: ~2s per call on the
         # Pi. Run it in a thread so post-sync workers can't freeze the app.
         idx_envs = await asyncio.to_thread(
             indexmail.list_envelopes,
             account, folder, page, size,
-            translated_idx if isinstance(translated_idx, str) else None,
+            translated if isinstance(translated, str) else None,
         )
         if idx_envs is not None:
             if _ENVCACHE_TTL > 0:
@@ -297,19 +318,12 @@ async def list_envelopes(
         "-o",
         "json",
     ]
-    if query:
-        translated = translate_query(query)
-        if translated is TRANSLATE_DROP:
-            # himalaya's filter grammar can't express this query (e.g. a
-            # relative window like since:"1h"). Degrade to an unfiltered recent
-            # listing instead of failing the call — callers that need a tighter
-            # window filter the returned envelopes by their `date` field.
-            translated = None
-        if translated:
-            # himalaya 1.x envelope list takes the query as variadic positional
-            # tokens, not via -q. Split on whitespace so multi-word queries
-            # ("before 2024-01-01") become two separate argv entries.
-            argv += translated.split()
+    if query and isinstance(translated, str) and translated:
+        # himalaya 1.x envelope list takes the query as variadic positional
+        # tokens, not via -q. Split on whitespace so multi-word queries
+        # ("before 2024-01-01") become two separate argv entries.
+        # (translated was resolved at the top; a drop already raised there.)
+        argv += translated.split()
     out = await _run(*argv)
     data = _json(out)
     result = (
