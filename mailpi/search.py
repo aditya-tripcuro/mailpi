@@ -297,13 +297,13 @@ def index_message(conn, account: str, disk_folder: str, maildir_key: str, path: 
         }
         conn.execute(_UPSERT_SQL, params)
         return True
-    except sqlite3.OperationalError as exc:
-        # Lock contention is transient, not a property of this message: let
-        # the caller stop here so the watermark doesn't skip past the file.
-        if _is_transient_db_error(exc):
-            raise
-        log.warning("index_message failed for %s: %s", path, exc)
-        return False
+    except sqlite3.OperationalError:
+        # Any DB write error — transient lock contention OR a constraint
+        # failure — must reach the caller: the folder stops and retries, so
+        # the watermark never advances past a message that did not land in
+        # the index (a permanent-looking error retried per pass is cheaper
+        # than mail silently missing from search forever).
+        raise
     except Exception as exc:  # noqa: BLE001
         log.warning("index_message failed for %s: %s", path, exc)
         return False
@@ -696,7 +696,39 @@ def backfill(
     ``rebuild`` drops every indexed row first (fresh rebuild). ``reconcile``
     afterwards deletes rows whose .eml no longer exists on disk. Idempotent:
     a re-run without ``rebuild`` re-upserts by msg_key (cheap)."""
+    import fcntl
+
     db.migrate()
+    # Serialize against incremental passes: a manual backfill IS indexing,
+    # so holding the lock (timer + web worker skip cleanly while it runs) is
+    # correct, not an inconvenience.
+    lock_fh = None
+    try:
+        config.INDEX_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+        lock_fh = open(config.INDEX_LOCK_PATH, "a")  # noqa: SIM115 — call duration
+        try:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock_fh.close()
+            raise RuntimeError(
+                "index lock held by another pass — run the backfill when the "
+                "mailpi-index.timer / web worker is idle (it skips cleanly)")
+    except OSError as exc:
+        if lock_fh is not None:
+            lock_fh.close()
+        raise RuntimeError(f"cannot open index lock {config.INDEX_LOCK_PATH}: {exc}")
+    try:
+        return _backfill_locked(account, rebuild=rebuild, reconcile=reconcile,
+                                progress=progress)
+    finally:
+        if lock_fh is not None:
+            try:
+                fcntl.flock(lock_fh, fcntl.LOCK_UN)
+            finally:
+                lock_fh.close()
+
+
+def _backfill_locked(account, *, rebuild, reconcile, progress) -> dict:
     from . import accounts as accounts_mod
 
     names = [account] if account else accounts_mod.list_real_account_names()
@@ -894,6 +926,16 @@ _META_FIELDS = {"account", "folder", "after", "before", "since", "until"}
 # distinct alternative so it can be rejected loudly instead of slipping
 # through as literal text.
 _TOKEN_RE = re.compile(r'(\w+):"([^"]*)"|(\w+):(?=\s|$)|(\w+):(\S+)|"([^"]*)"|(\S+)')
+# Colon-form tokens that are ordinary PROSE, not grammar mistakes: reply
+# prefixes (Re:/Fwd:/Aw:), clock times (14:30), URLs (https://…). Everything
+# else `word:value` on an unknown field is rejected loudly.
+_PROSE_TOKEN_RE = re.compile(
+    r"^(?:(?:re|fwd|fw|aw|sv):.*"          # reply prefixes (Re: Fwd: ...)
+    r"|\d{1,2}:\d{2}(?::\d{2})?"          # clock times (14:30, 09:15:40)
+    r"|[a-z][a-z0-9+.-]*://.*"             # URLs (https://...)
+    r").*$",
+    re.IGNORECASE,
+)
 
 
 class QueryFilterError(ValueError):
@@ -1027,14 +1069,26 @@ def parse_query(raw: str, *, now: int | None = None) -> tuple[str, dict]:
             fts_parts.append(f"{col}:{_fts_quote(value)}")
             continue
         if field is not None:
-            # Unknown colon-form. Window-shaped values ("received:1h",
-            # "before:2026-01-01") are agent mistakes aimed at this grammar —
-            # fail loud rather than silently search for the literal. Anything
-            # else (prose "Re:", times "14:30", URLs) is an ordinary term.
+            # Unknown colon-form. Window-shaped values ("received:1h") or
+            # any other value on an unknown filter-like field
+            # ("received:invoice") are agent mistakes aimed at this grammar
+            # — fail loud rather than silently search an unfiltered or
+            # literal result. Genuine prose keeps working via a narrow
+            # whitelist: reply prefixes (Re:/Fwd:), clock times (14:30),
+            # URLs (https://…), and quoted strings.
             if himalaya.is_window_value(value):
                 raise QueryFilterError(
                     f"unsupported time filter {field + ':' + value!r} — use "
                     "since:/after:/before:/until: (e.g. since:1h)"
+                )
+            if not is_quoted and not _PROSE_TOKEN_RE.match(f"{field}:{value}"):
+                # A QUOTED value ("note:\"hello world\"") is an explicit
+                # literal request — always searched as written.
+                raise QueryFilterError(
+                    f"unsupported filter {field + ':' + value!r} — known "
+                    "filters: from: to: subject: body: account: folder: "
+                    "after: before: since: until: (quote the term to search "
+                    "it literally)"
                 )
             fts_parts.append(_fts_quote(f"{field}:{value}"))
             continue
@@ -1110,11 +1164,11 @@ def search_messages(
     if account is not None:
         if not account.strip():
             raise QueryFilterError("account filter: has an empty value")
-        filters["account"] = account
+        filters["account"] = account.strip()
     if folder is not None:
         if not folder.strip():
             raise QueryFilterError("folder filter: has an empty value")
-        filters["folder"] = folder
+        filters["folder"] = folder.strip()
     # `is not None` (not truthiness): an explicitly supplied empty value is a
     # caller error and must fail loud, not silently unfilter.
     if after is not None:

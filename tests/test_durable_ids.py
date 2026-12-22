@@ -342,6 +342,15 @@ def test_repair_takes_lock_and_builds_indexes(fresh_db, tmp_path):
         fcntl.flock(lock, fcntl.LOCK_UN)
         lock.close()
 
+    # idx_messages_mid must NOT exist before repair (migrate() must never
+    # build an index over a populated table inside the deploy timeout).
+    conn = fresh_db.connect()
+    pre = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'idx_messages%'"
+    ).fetchall()}
+    assert "idx_messages_mid" not in pre
+    conn.close()
+
     st = search.repair_index()
     assert st["arrival_backfilled"] == 1
     conn = fresh_db.connect()
@@ -349,7 +358,8 @@ def test_repair_takes_lock_and_builds_indexes(fresh_db, tmp_path):
         "SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'idx_messages%'"
     ).fetchall()}
     conn.close()
-    assert {"idx_messages_arrival_ts", "idx_messages_account_indexed"} <= names
+    assert {"idx_messages_arrival_ts", "idx_messages_account_indexed",
+            "idx_messages_mid"} <= names
 
 
 def test_clock_step_rescan_reindexes_watermark_mtime_file(fresh_db, tmp_path):
@@ -404,10 +414,15 @@ def test_busy_deferral_records_error_in_last_run(fresh_db, tmp_path, monkeypatch
         return real_extract(msg)
 
     monkeypatch.setattr(search, "extract_index_fields", flaky)
-    r1 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
-    assert r1["deferred"] == 1
-
     monkeypatch.setattr("mailpi.accounts.list_real_account_names", lambda: ["Acct"])
+    r1 = search.run_index_pass()  # the recorded path, flake active
+    assert r1["deferred"] == 1
+    with fresh_db.get_conn() as conn:
+        rec = _json.loads(fresh_db.get_setting(conn, search.INDEX_RUN_KEY))
+    assert rec["error"] and "deferred" in rec["error"], (
+        "a deferred run must never look clean in index_last_run")
+
+    monkeypatch.setattr(search, "extract_index_fields", real_extract)
     search.run_index_pass()  # recovery pass (no flake) — recorded clean
 
     with fresh_db.get_conn() as conn:
@@ -445,3 +460,22 @@ def test_legacy_row_without_mid_hit_and_repair(fresh_db, tmp_path):
     hit2 = search.search_messages("legacy-mid-body")["hits"][0]
     assert hit2["mid"] and hit2["mid"].startswith("m_")
     assert search.read_by_mid(hit2["mid"]) is not None
+
+
+def test_backfill_refuses_when_index_lock_held(fresh_db, tmp_path, monkeypatch):
+    """Manual backfills hold the index lock like repair does (they ARE
+    indexing) — contention is a clean refusal, not a SQLite collision."""
+    import fcntl
+
+    from mailpi import config
+
+    monkeypatch.setattr("mailpi.accounts.list_real_account_names", lambda: [])
+    lock = open(config.INDEX_LOCK_PATH, "a")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        with pytest.raises(RuntimeError, match="index lock held"):
+            search.backfill()
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
+    search.backfill()  # unheld: proceeds

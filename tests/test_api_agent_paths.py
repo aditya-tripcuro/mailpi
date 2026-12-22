@@ -100,3 +100,23 @@ def test_index_flag_combinations_rejected(tmp_path):
         r = subprocess.run([sys.executable, str(bin_), *args],
                            capture_output=True, text=True, timeout=60)
         assert r.returncode == 2, (args, r.stderr)
+
+
+def test_envelopes_unsupported_query_is_422(client, read_token, tmp_path):
+    """The strict-envelope contract end to end: an untranslatable window on
+    /api/envelopes is a 422 unsupported_query, never a silent unfiltered list."""
+    from mailpi import db as db_mod
+    import datetime as _dt
+
+    now = _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
+    with db_mod.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO accounts(name, email, display_name, smtp_host, smtp_port,"
+            " created_at, updated_at) VALUES ('Work','w@x.com','Work','smtp.x',587,"
+            " ?, ?)", (now, now))
+    _index_one(tmp_path)
+    for q in ("since:1h", "from:amazon or subject:receipt", "before:not-a-date"):
+        r = client.get("/api/envelopes", params={"account": "Work", "q": q},
+                       headers=_auth(read_token))
+        assert r.status_code == 422, (q, r.status_code, r.text)
+        assert r.json()["error"]["code"] == "unsupported_query", q

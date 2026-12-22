@@ -60,7 +60,9 @@ def _presented_token() -> str | None:
     nonblock = getattr(os, "O_NONBLOCK", 0)  # a FIFO at the path must not hang us
     try:
         fd = os.open(p, os.O_RDONLY | nofollow | nonblock)
-    except OSError:
+    except OSError as exc:
+        if exc.errno == __import__("errno").ELOOP:
+            _diag(f"agent token file {p} is a symlink — refusing")
         return None
     try:
         import stat as _stat

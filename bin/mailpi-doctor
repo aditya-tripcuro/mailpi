@@ -173,12 +173,14 @@ def main() -> int:
         if not events:
             _check("sync_hook_delivery", WARN,
                    "sync-hook-last-error present but empty/malformed — delete it")
-        parts = [
-            f"{name} at {d.get('at', '?')}: {str(d.get('error', ''))[:100]}"
-            for name, d in sorted(events.items())
-        ]
-        _check("sync_hook_delivery", WARN,
-               "hook POST failure(s) — indexing/classify may be stale: " + "; ".join(parts))
+        else:
+            parts = [
+                f"{name} at {d.get('at', '?')}: {str(d.get('error', ''))[:100]}"
+                for name, d in sorted(events.items()) if isinstance(d, dict)
+            ]
+            _check("sync_hook_delivery", WARN,
+                   "hook POST failure(s) — indexing/classify may be stale: "
+                   + "; ".join(parts))
     except FileNotFoundError:
         _check("sync_hook_delivery", OK)
     except (ValueError, AttributeError, TypeError):

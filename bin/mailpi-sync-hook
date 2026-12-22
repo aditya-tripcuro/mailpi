@@ -115,11 +115,31 @@ def _write_marker(event: str, error: str) -> None:
                 lock.close()
 
 
-def _clear_marker() -> None:
+def _clear_events(names: tuple[str, ...]) -> None:
+    """Resolve failures: drop the given events from the marker, unlinking the
+    file when nothing is left. A successful stop POST resolves start/stop
+    (indexing fired for this cycle) but must NOT wipe a classify-new failure
+    or a newer cycle's start failure — per-event, not per-file."""
     lock = None
     try:
         lock = _marker_lock()
-        _marker_path().unlink()
+        prev = _read_marker()
+        if prev is None:
+            return
+        events = prev.get("events")
+        if not isinstance(events, dict):
+            _marker_path().unlink()
+            return
+        remaining = {k: v for k, v in events.items() if k not in names}
+        if remaining:
+            payload = json.dumps({"at": time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "events": remaining})
+            p = _marker_path()
+            tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+            tmp.write_text(payload)
+            os.replace(tmp, p)
+        else:
+            _marker_path().unlink()
     except OSError:
         pass
     finally:
@@ -183,16 +203,19 @@ def main() -> int:
         if delivered and ok:
             # Only a successful stop POST both fires the incremental indexer
             # in the web app AND means the sync itself succeeded — that is
-            # the moment any stale failure marker stops being true. A
-            # delivered-but-failed sync (ok=False) leaves the marker up:
-            # indexing did not run.
-            _clear_marker()
+            # the moment the start/stop failures for this cycle stop being
+            # true. A delivered-but-failed sync (ok=False) leaves the marker
+            # up: indexing did not run, and account status (mark_error) is
+            # the freshness signal agents should read for that case.
+            _clear_events(("start", "stop"))
         if ok:
             # Trigger classification of new envelopes. Best-effort; the
             # endpoint short-circuits if nothing to classify. Its failures are
             # recorded in the marker with a distinct event so they're never
-            # confused with sync-hook (indexing) failures.
-            _post({}, path="/ui/internal/classify-new", event="classify-new")
+            # confused with sync-hook (indexing) failures; its success
+            # resolves that event.
+            if _post({}, path="/ui/internal/classify-new", event="classify-new"):
+                _clear_events(("classify-new",))
     else:
         sys.stderr.write(f"unknown phase: {phase!r}\n")
         return 2

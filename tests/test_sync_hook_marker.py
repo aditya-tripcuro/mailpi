@@ -51,10 +51,12 @@ def _marker(env):
     return {"at": rec.get("at"), "events": events}
 
 
-def _serve(status: int, connections: int = 1, payload: bytes = b"") -> int:
-    """Loopback HTTP server answering `connections` requests with `status`, so
-    the hook's success and error paths are exercised for real. The hook's stop
-    path posts twice (sync-hook then classify-new) to the same base URL."""
+def _serve(status, connections: int = 1, payload: bytes = b"") -> int:
+    """Loopback HTTP server answering `connections` requests with `status`
+    (an int, or a list of per-connection statuses), so the hook's success and
+    error paths are exercised for real. The hook's stop path posts twice
+    (sync-hook then classify-new) to the same base URL."""
+    statuses = status if isinstance(status, list) else [status] * connections
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
@@ -62,10 +64,11 @@ def _serve(status: int, connections: int = 1, payload: bytes = b"") -> int:
 
     def serve():
         try:
-            for _ in range(connections):
+            for i in range(len(statuses)):
                 conn, _ = sock.accept()
                 conn.recv(65536)
-                head = (f"HTTP/1.1 {status} X\r\nContent-Length: {len(payload)}\r\n"
+                code = statuses[i]
+                head = (f"HTTP/1.1 {code} X\r\nContent-Length: {len(payload)}\r\n"
                         "Connection: close\r\n\r\n").encode() + payload
                 conn.sendall(head)
                 conn.close()
@@ -134,14 +137,28 @@ def test_both_posts_failing_keeps_both_events(iso):
     assert set(marker["events"]) == {"stop", "classify-new"}
 
 
-def test_success_clears_even_after_multi_event_marker(iso):
-    env = {**iso, "MAILPI_WEB_PORT": str(_serve(204, connections=2))}
+def test_success_clears_stop_events_but_keeps_classify(iso):
+    """A successful stop resolves start/stop (indexing fired) but a
+    classify-new failure is only resolved by a successful classify POST."""
+    env = {**iso, "MAILPI_WEB_PORT": str(_serve([204, 500]))}
     Path(iso["MAILPI_DATA_DIR"], "sync-hook-last-error").write_text(json.dumps({
         "at": "old", "events": {
             "start": {"at": "t1", "error": "x", "base_url": "u"},
             "classify-new": {"at": "t2", "error": "y", "base_url": "u"},
         }}))
     r = _run_hook(env, "stop", "success")
+    assert r.returncode == 0
+    marker = _marker(iso)
+    assert marker is not None
+    assert set(marker["events"]) == {"classify-new"}
+
+
+def test_failed_sync_leaves_no_marker_when_none_existed(iso):
+    """A delivered-but-failed sync (ok=False) records account error status in
+    the app, not a marker here — indexing never fired, so there is no POST
+    failure to report."""
+    env = {**iso, "MAILPI_WEB_PORT": str(_serve(204))}
+    r = _run_hook(env, "stop", "exit-code")
     assert r.returncode == 0
     assert _marker(iso) is None
 

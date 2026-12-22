@@ -186,8 +186,9 @@ async def list_folders(account: str) -> list[dict]:
 # Gmail-style colon syntax (`from:foo`) or relative windows (`since:"1h"`),
 # which himalaya cannot parse and rejects. `translate_query` maps the
 # recognizable shortcuts to himalaya syntax and returns `TRANSLATE_DROP` for
-# anything it cannot express. `list_envelopes` treats a drop as "no filter" so
-# the call still succeeds; the UI renders an empty result instead.
+# anything it cannot express. Callers fail loud on a drop: `list_envelopes`
+# raises UnsupportedQueryError (the UI renders its dropped-query notice
+# instead of silently searching an unfiltered inbox).
 # ---------------------------------------------------------------------------
 
 TRANSLATE_DROP = object()  # sentinel: query was non-empty but untranslatable
@@ -219,9 +220,10 @@ _WINDOW_VALUE_RE = re.compile(r"^(?:\d+(?:\.\d+)?(?:ms|s|m|h|d|w)|\d{4}-\d{2}-\d
 
 def is_window_value(value: str) -> bool:
     """True if ``value`` looks like a window spec this grammar would have
-    understood (relative span or YYYY-MM-DD). Used by both the envelope
-    query drop check and search.parse_query's unknown-filter rejection."""
-    v = (value or "").strip()
+    understood (relative span or YYYY-MM-DD, case-insensitive so `since:1H`
+    is caught too). Used by both the envelope query drop check and
+    search.parse_query's unknown-filter rejection."""
+    v = (value or "").strip().lower()
     if _WINDOW_VALUE_RE.match(v):
         return True
     m = _RELATIVE_WINDOW_RE.match(v)
@@ -269,11 +271,17 @@ def translate_query(q: str | None) -> str | None | object:
     # token that is a KNOWN filter or carries a window-shaped value is
     # untranslatable shorthand, and dropping just that token silently narrows
     # what the caller asked for — drop the WHOLE query. Unknown prose
-    # prefixes ("Re:", "14:30") are ordinary text, not our grammar: ignore
-    # them and let the bare-text fallback below work as it always did.
+    # prefixes ("Re:", "14:30", URLs) are ordinary text, not our grammar:
+    # ignore them and let the bare-text fallback below work as it always did.
     for t in tokens:
         m2 = _COLON_SPLIT_RE.match(t)
         if m2 is None:
+            # `since:` with nothing after the colon is still a supplied
+            # filter when mixed in ("foo since:") — fail loud, never narrow.
+            if _COLON_TOKEN_RE.match(t) and (
+                    t.lower().rstrip(":") in _HIM_KEYWORDS
+                    or t.lower().rstrip(":") in _META_FIELD_NAMES):
+                return TRANSLATE_DROP
             continue
         fname, fval = m2.group(1).lower(), m2.group(2)
         if (fname in _HIM_KEYWORDS or fname in _META_FIELD_NAMES

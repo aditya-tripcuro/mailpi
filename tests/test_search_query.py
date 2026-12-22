@@ -250,3 +250,14 @@ def test_rebuild_deletes_in_batches_and_reindexes(fresh_db, tmp_path, monkeypatc
     # After rebuild the rows are re-indexed by the backfill that follows.
     res = search.backfill()
     assert search.search_messages("rebuild-batch-2")["total"] == 1
+
+
+def test_translate_query_prose_and_compound_pins():
+    """Pin himalaya.translate_query on the round-4/5 balance: prose colons
+    degrade to the broad fallback, window values on any field DROP."""
+    from mailpi import himalaya
+
+    assert himalaya.translate_query("Re: invoice") == (
+        "subject invoice or body invoice or from invoice or to invoice")
+    assert himalaya.translate_query("meeting received:1h30m") is himalaya.TRANSLATE_DROP
+    assert himalaya.translate_query("foo since:") is himalaya.TRANSLATE_DROP
