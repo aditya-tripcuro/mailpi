@@ -476,13 +476,12 @@ def _index_folders(
                             "index: %s/%s failed at %s, deferring %d file(s): %s",
                             account, disk_folder, path.name, len(entries) - i, exc,
                         )
-                        last_processed = _resume_before_i()
                         deferred += 1
                         try:
                             conn.execute("ROLLBACK TO per_msg")
                             conn.execute("RELEASE per_msg")
                             conn.execute("COMMIT")
-                        except sqlite3.OperationalError:
+                        except sqlite3.Error:
                             try:
                                 conn.execute("ROLLBACK")
                             except Exception:
@@ -1260,7 +1259,13 @@ def _resolve_path(path: str | None, account: str | None, disk_folder: str | None
             d = folder_dir / sub
             if not d.is_dir():
                 continue
-            for f in d.iterdir():
+            try:
+                entries = list(d.iterdir())
+            except OSError:
+                # An unreadable dir here must not abort the whole lookup —
+                # read_by_mid walks multiple recorded copies in order.
+                continue
+            for f in entries:
                 try:
                     if f.is_file() and maildir.message_key(f.name) == maildir_key:
                         rp = f.resolve()
@@ -1338,10 +1343,9 @@ def repair_index(*, batch: int = 2000, progress=None) -> dict:
             MAX(indexed_at) per account.
         (Verified via EXPLAIN QUERY PLAN: the per-account window shape uses
         the account index prefix + temp-sort, so an (account, arrival_ts)
-        composite is NOT built — the planner ignores it. If per-account windowed
-        listings prove slow on the live store, run ANALYZE (or add
-        idx_messages_account_arrival) and re-check EXPLAIN QUERY PLAN — on an
-        empty/un-ANALYZEd DB the planner prefers the account index.)
+        composite is NOT built — the planner ignores it. If per-account
+        windowed listings prove slow on the live store, run ANALYZE (or add
+        idx_messages_account_arrival) and re-check EXPLAIN QUERY PLAN.)
         The CREATE INDEXes hold SQLite's write lock for their duration
         (concurrent WRITERS can hit busy_timeout; readers stay fine under
         WAL), so run this soon after deploying, off-peak. If per-account

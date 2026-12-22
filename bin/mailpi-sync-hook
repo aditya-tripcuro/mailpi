@@ -115,11 +115,13 @@ def _write_marker(event: str, error: str) -> None:
                 lock.close()
 
 
-def _clear_events(names: tuple[str, ...]) -> None:
+def _clear_events(names: tuple[str, ...], before: float | None = None) -> None:
     """Resolve failures: drop the given events from the marker, unlinking the
-    file when nothing is left. A successful stop POST resolves start/stop
-    (indexing fired for this cycle) but must NOT wipe a classify-new failure
-    or a newer cycle's start failure — per-event, not per-file."""
+    file when nothing is left. With ``before`` (epoch seconds = this
+    invocation's start), only failures STAMPED before it are resolved — a
+    newer failure for the same event (an overlapping cycle's) survives.
+    Resolution is per-event: a successful stop POST resolves stop failures
+    only, never a classify-new failure or another cycle's start failure."""
     if not _marker_path().exists():
         return  # nothing to resolve — no lock file churn
     lock = None
@@ -138,7 +140,22 @@ def _clear_events(names: tuple[str, ...]) -> None:
         if not isinstance(events, dict):
             _marker_path().unlink()
             return
-        remaining = {k: v for k, v in events.items() if k not in names}
+        def _resolved(name: str) -> bool:
+            if name not in names:
+                return False
+            if before is None:
+                return True
+            entry = events[name]
+            if not isinstance(entry, dict):
+                return True
+            try:
+                stamped = time.mktime(time.strptime(
+                    str(entry.get("at", "")), "%Y-%m-%dT%H:%M:%SZ"))
+            except (ValueError, TypeError):
+                return True  # unparseable stamp: this invocation owns it
+            return stamped < before
+
+        remaining = {k: v for k, v in events.items() if not _resolved(k)}
         if remaining:
             payload = json.dumps({"at": time.strftime(
                 "%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "events": remaining})
@@ -197,12 +214,13 @@ def main() -> int:
         sys.stderr.write("usage: mailpi-sync-hook <start|stop> [service-result]\n")
         return 2
     phase = sys.argv[1]
+    invocation_started = time.time()  # resolve only failures older than this
     if phase == "start":
         if _post({"event": "start"}, event="start"):
             # A successful start proves the start path works again — resolve
-            # any prior start failure; a still-failing start overwrites its
+            # any PRIOR start failure; a still-failing start overwrites its
             # entry with a fresh stamp instead.
-            _clear_events(("start",))
+            _clear_events(("start",), before=invocation_started)
     elif phase == "stop":
         result = sys.argv[2] if len(sys.argv) > 2 else "success"
         ok = (result == "success")
@@ -220,7 +238,7 @@ def main() -> int:
             # A delivered-but-failed sync (ok=False) leaves the marker up:
             # indexing did not run, and account status (mark_error) is the
             # freshness signal agents should read for that case.
-            _clear_events(("stop",))
+            _clear_events(("stop",), before=invocation_started)
         if ok:
             # Trigger classification of new envelopes. Best-effort; the
             # endpoint short-circuits if nothing to classify. Its failures are
@@ -228,7 +246,7 @@ def main() -> int:
             # confused with sync-hook (indexing) failures; its success
             # resolves that event.
             if _post({}, path="/ui/internal/classify-new", event="classify-new"):
-                _clear_events(("classify-new",))
+                _clear_events(("classify-new",), before=invocation_started)
     else:
         sys.stderr.write(f"unknown phase: {phase!r}\n")
         return 2

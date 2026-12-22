@@ -184,12 +184,20 @@ def main() -> int:
             sys.stderr.flush()
             last[0] = now
 
-    result = search.backfill(
-        account=args.account,
-        rebuild=args.rebuild,
-        reconcile=args.reconcile,
-        progress=progress,
-    )
+    try:
+        result = search.backfill(
+            account=args.account,
+            rebuild=args.rebuild,
+            reconcile=args.reconcile,
+            progress=progress,
+        )
+    except RuntimeError as exc:
+        err = {"error": "index_lock_unavailable", "message": str(exc)}
+        if args.json:
+            print(_json.dumps(err))
+        else:
+            sys.stderr.write(f"error: {exc}\n")
+        return 1
     if not args.json:
         sys.stderr.write("\r" + " " * 60 + "\r")
     elapsed = time.time() - started

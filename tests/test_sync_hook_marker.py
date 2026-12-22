@@ -220,3 +220,22 @@ def test_non_dict_json_marker_unlinked_by_successful_stop(iso):
     r = _run_hook(env, "stop", "success")
     assert r.returncode == 0
     assert _marker(iso) is None
+
+
+def test_scoped_clear_keeps_newer_same_event_failure(iso):
+    """A successful invocation resolves only failures STAMPED before it
+    started — a newer failure for the same event (an overlapping cycle's)
+    survives the clear (codex round 10)."""
+    import time as _t
+    future = _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime(_t.time() + 3600))
+    Path(iso["MAILPI_DATA_DIR"], "sync-hook-last-error").write_text(json.dumps({
+        "at": future, "events": {
+            "start": {"at": future, "error": "newer cycle start failure",
+                      "base_url": "u"},
+        }}))
+    env = {**iso, "MAILPI_WEB_PORT": str(_serve([204, 204]))}
+    r = _run_hook(env, "stop", "success")
+    assert r.returncode == 0
+    marker = _marker(iso)
+    assert marker is not None, "a NEWER same-event failure must survive"
+    assert "newer cycle start failure" in marker["events"]["start"]["error"]

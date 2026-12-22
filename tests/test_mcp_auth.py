@@ -246,7 +246,7 @@ def test_caller_errors_audit_422_not_500(fresh_db, monkeypatch):
     with pytest.raises(ValueError):
         asyncio.run(mcp_server.search_messages("x since:zzz"))
     with pytest.raises(ValueError):
-        asyncio.run(mcp_server.read_message_by_mid("m_zzzz-not-in-db-zzzzzzzzzz"))
+        asyncio.run(mcp_server.read_message_by_mid("m_zzzzzzzzzzzzzzzznotindb"))
     with fresh_db.get_conn() as conn:
         rows = conn.execute(
             "SELECT path, status FROM api_audit WHERE method='MCP'"

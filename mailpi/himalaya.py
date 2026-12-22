@@ -214,7 +214,7 @@ _COLON_SPLIT_RE = re.compile(r"^(\w+):(.+)$")
 # draw the line in the same place.
 _PROSE_TOKEN_RE = re.compile(
     r"^(?:(?:re|fwd|fw|aw|sv):.*"          # reply prefixes (Re: Fwd: ...)
-    r"|\d{1,2}:\d{2}(?::\d{2})?\Z"       # clock times (14:30, 09:15:40)
+    r"|\d{1,2}:\d{2}(?::\d{2})?[.,;!?)]*\Z"  # clock times (14:30, "14:30.")
     r"|[a-z][a-z0-9+.-]*://.*"             # URLs (https://...)
     r")",
     re.IGNORECASE,

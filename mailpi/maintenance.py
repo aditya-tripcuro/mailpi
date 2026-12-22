@@ -513,6 +513,9 @@ def _inbox_stats(account: str, *, newer_than: float = 0.0,
     for sub in ("cur", "new"):
         d = maildir.MAILDIR_ROOT / account / "INBOX" / sub
         if not d.is_dir():
+            # A missing expected dir (unavailable/unmounted Maildir) must
+            # never read as "nothing pending" — surface it like an error.
+            scan_errors.append(f"{account}/INBOX/{sub}: missing directory")
             continue
         try:
             with os.scandir(d) as it:
@@ -628,8 +631,31 @@ def index_status(*, refresh: bool = False) -> dict:
             except (TypeError, ValueError):
                 acct_wm = 0.0
             tie = (acct_wm, tie_raw) if tie_raw and acct_wm > 0 else None
+            # Scandir FIRST: holding a read connection open across the whole
+            # directory walk would delay WAL checkpoints on SD card.
+            stats = _inbox_stats(name, newer_than=acct_wm, tie=tie)
+            if stats["scan_errors"]:
+                # tie-band location lookups need the DB only when the scan
+                # found same-mtime candidates — rerun under the connection.
+                with db.get_conn() as conn:
+                    stats = _inbox_stats(name, newer_than=acct_wm, tie=tie,
+                                         conn=conn)
+                    newest_indexed = conn.execute(
+                        "SELECT MAX(indexed_at) FROM messages WHERE account=?",
+                        (name,),
+                    ).fetchone()[0]
+                acct = accounts_mod.get_account(name) or {}
+                per_account.append({
+                    "name": name,
+                    "status": acct.get("status"),
+                    "last_synced_at": acct.get("last_synced_at"),
+                    "inbox_unindexed_estimate": stats["newer_than"],
+                    "inbox_newest_file_ts": stats["newest_mtime"],
+                    "inbox_scan_errors": stats["scan_errors"],
+                    "newest_indexed_at": newest_indexed,
+                })
+                continue
             with db.get_conn() as conn:
-                stats = _inbox_stats(name, newer_than=acct_wm, tie=tie, conn=conn)
                 newest_indexed = conn.execute(
                     "SELECT MAX(indexed_at) FROM messages WHERE account=?", (name,)
                 ).fetchone()[0]
@@ -658,6 +684,15 @@ def index_status(*, refresh: bool = False) -> dict:
                 rows_without_mid = int(conn.execute(
                     "SELECT COUNT(*) FROM messages WHERE mid IS NULL"
                 ).fetchone()[0])
+            # refresh the entry so the gap doesn't recur on every poll
+            try:
+                with db.get_conn() as conn:
+                    db.set_setting(conn, INDEX_STATUS_CACHE_KEY, _json.dumps({
+                        "computed_at": now, "accounts": per_account,
+                        "rows": index_rows, "rows_without_mid": rows_without_mid,
+                    }))
+            except Exception:  # noqa: BLE001
+                pass
     else:
         # Cheap COUNTs only — db.index_stats() would SUM(LENGTH(body)) and
         # GROUP BY across the whole index on every call.

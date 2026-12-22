@@ -63,7 +63,7 @@ mkdir -p ~/.config/systemd/user
 cp systemd/*.service systemd/*.timer ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now mailpi-web.service mbsync.timer \
-    mailpi-prune.timer mailpi-maintenance.timer
+    mailpi-prune.timer mailpi-maintenance.timer mailpi-index.timer
 loginctl enable-linger $USER
 
 # first run
