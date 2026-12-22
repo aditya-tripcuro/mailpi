@@ -193,3 +193,60 @@ def test_prose_with_colons_stays_literal():
         search.parse_query("since:")
     with pytest.raises(search.QueryFilterError):
         search.parse_query("from:")
+
+
+def test_prose_colon_tokens_add_exactly_one_term():
+    """Regression (review round 4): the unknown-colon branch must `continue` —
+    without it each prose token also fell through to the bare-text branch,
+    appending fragment terms ("14:30" AND "30")."""
+    match, _ = search.parse_query("meeting 14:30 tomorrow")
+    assert match == '"meeting" "14:30" "tomorrow"'
+    match, _ = search.parse_query("https://example.com refund")
+    assert match == '"https://example.com" "refund"'
+    match, _ = search.parse_query('note:"hello world"')
+    assert match == '"note:hello world"'
+
+
+def test_compound_window_value_on_unknown_field_raises():
+    with pytest.raises(search.QueryFilterError):
+        search.parse_query("received:1h30m")
+    with pytest.raises(search.QueryFilterError):
+        search.parse_query("received:2d")
+
+
+def test_rebuild_deletes_in_batches_and_reindexes(fresh_db, tmp_path, monkeypatch):
+    """--rebuild must use bounded DELETEs (AGENTS.md batched-write rule), not
+    one unbounded transaction."""
+    import pytest as _pytest
+
+    from tests.test_search_index import _mk, _write_eml
+
+    root = tmp_path / "Mail"
+    cur = root / "Work" / "INBOX" / "cur"
+    for i in range(1, 4):
+        p = _write_eml(cur, f"{i}.x{i}:2,S",
+                       _mk(body=f"rebuild-batch-{i}", msgid=f"<rb{i}@x>"))
+    monkeypatch.setattr("mailpi.accounts.list_real_account_names",
+                        lambda: ["Work"])
+    search.backfill()
+    assert search.search_messages("rebuild-batch-1")["total"] == 1
+
+    deleted: list[str] = []
+
+    def counting_connect(*a, **kw):
+        conn = real_connect(*a, **kw)
+        conn.set_trace_callback(
+            lambda stmt: deleted.append(stmt)
+            if stmt.lstrip().upper().startswith("DELETE FROM MESSAGES") else None
+        )
+        return conn
+
+    real_connect = fresh_db.connect
+    monkeypatch.setattr(search.db, "connect", counting_connect)
+    monkeypatch.setattr(search, "_REBUILD_BATCH", 2)
+    search.backfill(rebuild=True)
+    assert deleted, "expected batched DELETE statements"
+    assert all("LIMIT" in d for d in deleted), deleted
+    # After rebuild the rows are re-indexed by the backfill that follows.
+    res = search.backfill()
+    assert search.search_messages("rebuild-batch-2")["total"] == 1

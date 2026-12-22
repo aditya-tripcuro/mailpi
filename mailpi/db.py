@@ -475,7 +475,12 @@ def _migrate_identity(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE messages ADD COLUMN mid TEXT")
     if "content_hash" not in cols:
         conn.execute("ALTER TABLE messages ADD COLUMN content_hash TEXT")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_mid ON messages(mid)")
+    # NOTE: idx_messages_mid is deliberately NOT built here — on an existing
+    # install migrate() runs inside the uvicorn lifespan under the deploy
+    # health timeout, and CREATE INDEX over a populated 1.3 GB table can
+    # exceed it (fresh installs get it from `bin/mailpi-index --repair` in
+    # the same post-deploy step). By-mid lookups scan until then; the
+    # rollout requires --repair before agent usage ramps up.
 
 
 def _migrate_arrival(conn: sqlite3.Connection) -> None:

@@ -180,10 +180,12 @@ def main() -> int:
             "ok": ok,
             "service_result": result,
         }, event="stop")
-        if delivered:
-            # A successful stop POST is what fires the incremental indexer in
-            # the web app — that is exactly the moment any stale failure
-            # marker stops being true.
+        if delivered and ok:
+            # Only a successful stop POST both fires the incremental indexer
+            # in the web app AND means the sync itself succeeded — that is
+            # the moment any stale failure marker stops being true. A
+            # delivered-but-failed sync (ok=False) leaves the marker up:
+            # indexing did not run.
             _clear_marker()
         if ok:
             # Trigger classification of new envelopes. Best-effort; the

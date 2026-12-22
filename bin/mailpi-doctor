@@ -170,6 +170,9 @@ def main() -> int:
         if not isinstance(events, dict):
             # Legacy flat format.
             events = {rec.get("event", "?"): rec} if rec.get("event") else {}
+        if not events:
+            _check("sync_hook_delivery", WARN,
+                   "sync-hook-last-error present but empty/malformed — delete it")
         parts = [
             f"{name} at {d.get('at', '?')}: {str(d.get('error', ''))[:100]}"
             for name, d in sorted(events.items())

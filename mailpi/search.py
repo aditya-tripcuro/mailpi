@@ -26,7 +26,7 @@ from pathlib import Path
 
 import bleach
 
-from . import config, db, maildir
+from . import config, db, himalaya, maildir
 
 log = logging.getLogger("mailpi.search")
 
@@ -450,6 +450,7 @@ def _index_folders(
                             account, disk_folder, path.name, len(entries) - i, exc,
                         )
                         last_processed = _resume_before_i()
+                        deferred += 1
                         try:
                             conn.execute("COMMIT")
                         except sqlite3.OperationalError:
@@ -568,6 +569,7 @@ def _index_folders(
 
 
 INDEX_RUN_KEY = "index_last_run"  # settings key: JSON record of the latest incremental pass
+_REBUILD_BATCH = 5000  # rows per DELETE while --rebuild wipes the index
 
 
 def _record_run(result: dict, started: float, error: str | None = None) -> None:
@@ -596,10 +598,11 @@ def run_index_pass(*, record: bool = True) -> dict:
     capped at SEARCH_INDEX_MAX_PER_RUN). Used by the post-sync worker in the
     web app and by `bin/mailpi-index --run-once` (the timer backstop).
 
-    Takes the cross-process index lock (``config.INDEX_LOCK_PATH`` — the same
-    file systemd/mailpi-index.service flocks) so timer runs, the web worker,
-    and each other exclude instead of colliding on SQLite's busy timeout;
-    returns skipped when the lock is held."""
+    Takes the cross-process index lock (``config.INDEX_LOCK_PATH`` — the
+    systemd timer's ExecStart deliberately has NO flock wrapper; this
+    function is the sole lock owner) so timer runs, the web worker, and
+    bin --repair exclude each other instead of colliding on SQLite's busy
+    timeout; returns skipped when the lock is held."""
     import fcntl
 
     started = time.time()
@@ -698,11 +701,23 @@ def backfill(
 
     names = [account] if account else accounts_mod.list_real_account_names()
     if rebuild:
-        with db.get_conn() as conn:
-            if account:
-                conn.execute("DELETE FROM messages WHERE account=?", (account,))
-            else:
-                conn.execute("DELETE FROM messages")
+        # Batched deletes (AGENTS.md rule): one unbounded DELETE over the
+        # whole index would hold the write lock for minutes on the live DB.
+        while True:
+            with db.get_conn() as conn:
+                if account:
+                    cur = conn.execute(
+                        "DELETE FROM messages WHERE id IN (SELECT id FROM"
+                        " messages WHERE account=? LIMIT ?)",
+                        (account, _REBUILD_BATCH),
+                    )
+                else:
+                    cur = conn.execute(
+                        "DELETE FROM messages WHERE id IN (SELECT id FROM"
+                        " messages LIMIT ?)", (_REBUILD_BATCH,))
+                if not cur.rowcount:
+                    break
+                log.info("index: rebuild deleted %d rows so far", cur.rowcount)
     result = _index_folders(
         names, since_watermark=False, max_files=None, progress=progress
     )
@@ -830,6 +845,23 @@ def prepass(account: str | None = None, *, progress=None) -> dict:
     with db.get_conn() as conn:
         top = conn.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0]
     for lo in range(0, top + 1, 2000):
+        # Heal rows whose identity postdates their last re-index: a messages
+        # row with mid=NULL but a known location takes that location's mid
+        # (rows the refresh branch above skipped because their content hash
+        # was already recorded). Batched, non-FTS columns only.
+        with db.get_conn() as conn:
+            cur = conn.execute(
+                "UPDATE messages SET mid = (SELECT l.mid FROM message_locations l"
+                " WHERE l.account = messages.account"
+                " AND l.disk_folder = messages.disk_folder"
+                " AND l.maildir_key = messages.maildir_key)"
+                " WHERE id >= ? AND id < ? AND mid IS NULL"
+                " AND EXISTS (SELECT 1 FROM message_locations l2 WHERE"
+                " l2.account = messages.account AND l2.disk_folder = messages.disk_folder"
+                " AND l2.maildir_key = messages.maildir_key)",
+                (lo, lo + 2000),
+            )
+            st["mids_backfilled"] = st.get("mids_backfilled", 0) + (cur.rowcount or 0)
         with db.get_conn() as conn:
             cur = conn.execute(
                 "UPDATE messages SET path = substr(path, ?) WHERE id >= ? AND id < ?"
@@ -876,10 +908,6 @@ class QueryFilterError(ValueError):
 _DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 # 30m / 2h / 1d / 7d / 1h30m / 90s — at least one nonzero component.
 _RELATIVE_RE = re.compile(r"^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$")
-# A window-shaped VALUE after an unknown field: (e.g. "received:1h") — an
-# agent mistake aimed at this grammar's window syntax; rejected loudly while
-# ordinary prose with colons ("Re:", "14:30") stays a literal search term.
-_WINDOW_VALUE_RE = re.compile(r"^(?:\d+(?:\.\d+)?(?:ms|s|m|h|d|w)|\d{4}-\d{2}-\d{2})$")
 
 
 def _resolve_window_value(value: str, *, now: int, end: bool = False) -> int | None:
@@ -1003,12 +1031,13 @@ def parse_query(raw: str, *, now: int | None = None) -> tuple[str, dict]:
             # "before:2026-01-01") are agent mistakes aimed at this grammar —
             # fail loud rather than silently search for the literal. Anything
             # else (prose "Re:", times "14:30", URLs) is an ordinary term.
-            if _WINDOW_VALUE_RE.match(value) or _DATE_RE.match(value):
+            if himalaya.is_window_value(value):
                 raise QueryFilterError(
                     f"unsupported time filter {field + ':' + value!r} — use "
                     "since:/after:/before:/until: (e.g. since:1h)"
                 )
             fts_parts.append(_fts_quote(f"{field}:{value}"))
+            continue
         # bare / quoted free text
         if " " in value:
             fts_parts.append('"' + value.replace('"', '""') + '"')
@@ -1253,11 +1282,18 @@ def repair_index(*, batch: int = 2000, progress=None) -> dict:
     try:
         config.INDEX_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
         lock_fh = open(config.INDEX_LOCK_PATH, "a")  # noqa: SIM115 — call duration
-        fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        raise RuntimeError(
-            "index lock held by another pass — run --repair when the "
-            "mailpi-index.timer / web worker is idle (it skips cleanly)")
+        try:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock_fh.close()
+            lock_fh = None
+            raise RuntimeError(
+                "index lock held by another pass — run --repair when the "
+                "mailpi-index.timer / web worker is idle (it skips cleanly)")
+    except OSError as exc:
+        if lock_fh is not None:
+            lock_fh.close()
+        raise RuntimeError(f"cannot open index lock {config.INDEX_LOCK_PATH}: {exc}")
     try:
         st = _repair_locked(batch=batch, progress=progress)
     finally:
@@ -1318,12 +1354,16 @@ def _repair_locked(*, batch: int, progress) -> dict:
     # maintenance.vacuum_now).
     with db.get_conn() as conn:
         conn.execute("PRAGMA temp_store = 1")  # FILE
-        conn.execute(f"PRAGMA temp_store_directory = '{config.DB_PATH.parent}'")
+        _tmpdir = str(config.DB_PATH.parent).replace("'", "''")
+        conn.execute(f"PRAGMA temp_store_directory = '{_tmpdir}'")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_arrival_ts ON messages(arrival_ts)"
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_account_indexed"
             " ON messages(account, indexed_at)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_mid ON messages(mid)"
         )
     return st

@@ -25,9 +25,10 @@ MCP_AGENT_TOKEN_PATH = Path(
     or Path.home() / ".config" / "mailpi" / "agent.token"
 )
 
-# Cross-process mutual exclusion for incremental index passes (web worker vs
-# mailpi-index.timer vs each other). Same file systemd/mailpi-index.service
-# flocks; keep the two in sync.
+# Cross-process mutual exclusion for incremental index passes (web worker,
+# mailpi-index.timer's bin call, and bin --repair all flock this file;
+# search.run_index_pass is the sole lock owner — the systemd unit deliberately
+# has no flock(1) wrapper, which would double-lock).
 INDEX_LOCK_PATH = Path(
     os.environ.get("MAILPI_INDEX_LOCK")
     or Path.home() / ".config" / "mailpi" / "mailpi-index.lock"

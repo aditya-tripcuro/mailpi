@@ -21,9 +21,9 @@ Usage:
     mailpi-index --prepass          # online identity/location pre-pass (safe while web runs)
     mailpi-index --run-once         # ONE bounded incremental pass (watermark-gated,
                                     # capped) — what mailpi-index.timer runs every 5 min
-    mailpi-index --repair           # poison-date repair + arrival_ts backfill + window
-                                    # index (batched, safe while web runs; run once after
-                                    # upgrading)
+    mailpi-index --repair           # poison-date repair + arrival_ts backfill + indexes
+                                    # (batched, idempotent; serialized under the index lock;
+                                    # run once after upgrading, off-peak)
 
 The default (no flags) is an UNBOUNDED full walk with WAL-truncate checkpoints
 per batch — right for a manual rebuild, wrong for a timer. The timer must call
@@ -83,8 +83,8 @@ def main() -> int:
                            "Ignores --account/--rebuild/--reconcile.")
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
     args = ap.parse_args()
-    if (args.run_once or args.repair) and args.account:
-        ap.error("--account only applies to full backfill/prepass modes")
+    if (args.run_once or args.repair) and (args.account or args.rebuild or args.reconcile):
+        ap.error("--run-once/--repair take no --account/--rebuild/--reconcile")
 
     import json as _json
 
@@ -109,7 +109,15 @@ def main() -> int:
                 last[0] = time.time()
 
         last = [t0]
-        res = search.repair_index(progress=_prog)
+        try:
+            res = search.repair_index(progress=_prog)
+        except RuntimeError as exc:
+            err = {"error": "index_lock_held", "message": str(exc)}
+            if args.json:
+                print(_json.dumps(err))
+            else:
+                sys.stderr.write(f"error: {exc}\n")
+            return 1
         res["elapsed_s"] = round(time.time() - t0, 1)
         if not args.json:
             sys.stderr.write("\r" + " " * 60 + "\r")
@@ -131,7 +139,10 @@ def main() -> int:
         else:
             print(f"indexed {result.get('indexed', 0):,} messages across "
                   f"{result.get('folders', 0)} folders in {elapsed}s"
-                  + (" (skipped)" if result.get("skipped") else ""))
+                  + (" (skipped)" if result.get("skipped") else "")
+                  + (f" — DEFERRED {result.get('deferred', 0)} folder(s)"
+                     " (unreadable/busy mail NOT indexed)"
+                     if result.get("deferred") else ""))
         return 0
 
     if args.stats:

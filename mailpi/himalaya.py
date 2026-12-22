@@ -206,6 +206,29 @@ _Q_FIELD_RE = re.compile(r"^(from|to|subject|body|flag)\s*:\s*(\S.*)$", re.IGNOR
 # colon token is agent shorthand; if it wasn't one of the shortcuts above it
 # is untranslatable (e.g. `since:1h`).
 _COLON_TOKEN_RE = re.compile(r"^\w+:")
+_COLON_SPLIT_RE = re.compile(r"^(\w+):(.+)$")
+# Known agent filter names (superset of himalaya's own) — a `name:value`
+# token with one of these prefixes is grammar shorthand, never prose.
+_META_FIELD_NAMES = {"account", "folder", "after", "before", "since", "until"}
+# A window-shaped VALUE (relative spans incl. compounds like 1h30m, or a
+# calendar date) after an unknown field: — an agent mistake aimed at this
+# grammar's window syntax; rejected loudly while ordinary prose with colons
+# ("Re:", "14:30") stays a literal search term. Shared with search.parse_query.
+_WINDOW_VALUE_RE = re.compile(r"^(?:\d+(?:\.\d+)?(?:ms|s|m|h|d|w)|\d{4}-\d{2}-\d{2})$")
+
+
+def is_window_value(value: str) -> bool:
+    """True if ``value`` looks like a window spec this grammar would have
+    understood (relative span or YYYY-MM-DD). Used by both the envelope
+    query drop check and search.parse_query's unknown-filter rejection."""
+    v = (value or "").strip()
+    if _WINDOW_VALUE_RE.match(v):
+        return True
+    m = _RELATIVE_WINDOW_RE.match(v)
+    return bool(m and any(int(g or 0) for g in m.groups()))
+
+
+_RELATIVE_WINDOW_RE = re.compile(r"^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$")
 _HIM_KEYWORDS = {"and", "or", "not", "from", "to", "subject", "body", "flag",
                  "before", "after", "date"}
 _HIM_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._@+\-]+$")
@@ -242,12 +265,20 @@ def translate_query(q: str | None) -> str | None | object:
             return f"{field} {val}"
         return TRANSLATE_DROP
     tokens = s.split()
-    # Mixed queries ("from amazon since:1h", "foo since:1h"): any remaining
-    # colon-form token is untranslatable shorthand, and dropping just that
-    # token silently narrows what the caller asked for. Drop the WHOLE query
-    # — the bare-text fallback below must only apply to pure free text.
-    if any(_COLON_TOKEN_RE.match(t) for t in tokens):
-        return TRANSLATE_DROP
+    # Mixed queries ("from amazon since:1h", "foo since:1h"): a colon-form
+    # token that is a KNOWN filter or carries a window-shaped value is
+    # untranslatable shorthand, and dropping just that token silently narrows
+    # what the caller asked for — drop the WHOLE query. Unknown prose
+    # prefixes ("Re:", "14:30") are ordinary text, not our grammar: ignore
+    # them and let the bare-text fallback below work as it always did.
+    for t in tokens:
+        m2 = _COLON_SPLIT_RE.match(t)
+        if m2 is None:
+            continue
+        fname, fval = m2.group(1).lower(), m2.group(2)
+        if (fname in _HIM_KEYWORDS or fname in _META_FIELD_NAMES
+                or is_window_value(fval)):
+            return TRANSLATE_DROP
     # Already a himalaya expression? Pass through if every token is safe.
     if all(t.lower() in _HIM_KEYWORDS or _HIM_SAFE_TOKEN_RE.match(t) for t in tokens):
         if any(t.lower() in _HIM_KEYWORDS for t in tokens):

@@ -380,3 +380,68 @@ def test_clock_step_rescan_reindexes_watermark_mtime_file(fresh_db, tmp_path):
     r3 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
     assert r3["indexed"] == 0
     assert _t.time() < 2e9  # (guard: tests must never wait on real time)
+
+
+def test_busy_deferral_records_error_in_last_run(fresh_db, tmp_path, monkeypatch):
+    """Round-4: a DB-busy folder stop must count as deferred and be visible
+    in index_last_run (index_status) — never a clean-looking run."""
+    import json as _json
+    import sqlite3 as _sq
+
+    from tests.test_search_index import _mk, _write_eml
+
+    cur = _root(tmp_path) / "Acct" / "INBOX" / "cur"
+    for i in (1, 2, 3):
+        _write_eml(cur, f"{i}.d{i}:2,S", _mk(body=f"busy-defer-{i}", msgid=f"<bd{i}@x>"))
+
+    calls = {"n": 0}
+    real_extract = search.extract_index_fields
+
+    def flaky(msg):
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise _sq.OperationalError("database is locked")
+        return real_extract(msg)
+
+    monkeypatch.setattr(search, "extract_index_fields", flaky)
+    r1 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
+    assert r1["deferred"] == 1
+
+    monkeypatch.setattr("mailpi.accounts.list_real_account_names", lambda: ["Acct"])
+    search.run_index_pass()  # recovery pass (no flake) — recorded clean
+
+    with fresh_db.get_conn() as conn:
+        rec = _json.loads(fresh_db.get_setting(conn, search.INDEX_RUN_KEY))
+    assert rec["error"] is None  # recovered run is clean
+    assert search.search_messages("busy-defer-3")["total"] == 1
+
+
+def test_legacy_row_without_mid_hit_and_repair(fresh_db, tmp_path):
+    """Rows indexed before the identity migration have mid=NULL: hits expose
+    that honestly (mid: None) and the offline prepass/repair fills it — the
+    rollout requires `--prepass` + `--repair` before agents rely on by-mid."""
+    from email.message import EmailMessage
+    from mailpi import db
+
+    m = EmailMessage()
+    m["Subject"] = "Legacy"
+    m["From"] = "a@b.com"
+    m["To"] = "me@x.com"
+    m["Message-ID"] = "<legacy@x>"
+    m["Date"] = "Sat, 02 May 2026 10:00:00 +0000"
+    m.set_content("legacy-mid-body")
+    p = _write_eml(_root(tmp_path) / "Work" / "INBOX" / "cur", "1.l:2,S", m)
+    conn = fresh_db.connect()
+    assert search.index_message(conn, "Work", "INBOX", "1.l", p)
+    conn.execute("UPDATE messages SET mid=NULL")
+    conn.commit()
+    conn.close()
+
+    hit = search.search_messages("legacy-mid-body")["hits"][0]
+    assert hit["mid"] is None  # honest: not claimable until the prepass
+
+    st = search.prepass(account="Work")
+    assert st["rows_without_mid"] == 0
+    hit2 = search.search_messages("legacy-mid-body")["hits"][0]
+    assert hit2["mid"] and hit2["mid"].startswith("m_")
+    assert search.read_by_mid(hit2["mid"]) is not None

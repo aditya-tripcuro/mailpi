@@ -297,7 +297,8 @@ def vacuum_now(force: bool = False) -> dict:
         # full" mid-VACUUM despite 53 GiB on /. The explicit pragma (highest
         # priority, deprecated but supported) pins it next to the DB.
         conn.execute(f"PRAGMA temp_store = 1")  # FILE
-        conn.execute(f"PRAGMA temp_store_directory = '{config.DB_PATH.parent}'")
+        _tmpdir = str(config.DB_PATH.parent).replace("'", "''")
+        conn.execute(f"PRAGMA temp_store_directory = '{_tmpdir}'")
         conn.execute("VACUUM")
         db.set_setting(conn, "last_vacuum_month", month)
         # Fold the ~DB-sized copy-back WAL back into the main file.
@@ -556,8 +557,9 @@ def index_status(*, refresh: bool = False) -> dict:
                     if isinstance(cached.get("accounts"), list):
                         cached_accounts = cached["accounts"]
                         cached_at = cached.get("computed_at")
-                    if isinstance(cached.get("rows"), int):
-                        cached_rows = cached["rows"]
+                    r = cached.get("rows")
+                    if isinstance(r, int) and not isinstance(r, bool):
+                        cached_rows = r
         except (ValueError, TypeError, KeyError):
             pass
 

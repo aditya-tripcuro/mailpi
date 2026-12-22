@@ -168,3 +168,16 @@ def test_corrupt_marker_does_not_break_writes(iso):
     assert r.returncode == 0
     marker = _marker(iso)
     assert marker is not None and "start" in marker["events"]
+
+
+def test_failed_sync_keeps_prior_failure_marker(iso):
+    """A delivered-but-failed sync (ok=False) does NOT fire the indexer — so
+    it must not clear an unacknowledged failure marker."""
+    env = {**iso, "MAILPI_WEB_PORT": str(_serve(204, connections=1))}
+    Path(iso["MAILPI_DATA_DIR"], "sync-hook-last-error").write_text(json.dumps({
+        "at": "old", "events": {"stop": {"at": "old", "error": "earlier post failed",
+                                         "base_url": "u"}}}))
+    r = _run_hook(env, "stop", "exit-code")  # mbsync failed
+    assert r.returncode == 0
+    marker = _marker(iso)
+    assert marker is not None, "failed sync must leave the failure marker up"
