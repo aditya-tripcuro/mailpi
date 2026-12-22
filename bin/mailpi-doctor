@@ -152,25 +152,34 @@ def main() -> int:
             _check(f"timer_installed:{timer}", WARN,
                    "installed timer differs from repo copy — re-copy + daemon-reload")
         elif repo_t.exists():
-            active = subprocess.run(
-                ["systemctl", "--user", "is-active", timer],
-                capture_output=True, text=True,
-            ).stdout.strip()
+            try:
+                active = subprocess.run(
+                    ["systemctl", "--user", "is-active", timer],
+                    capture_output=True, text=True, timeout=5,
+                ).stdout.strip()
+            except (OSError, subprocess.TimeoutExpired):
+                active = "unknown"
             _check(f"timer_active:{timer}", OK if active == "active" else WARN,
                    f"systemctl --user is-active → {active or 'unknown'}")
 
     # --- index freshness / sync-hook delivery --------------------------------
     marker = config.DATA_DIR / "sync-hook-last-error"
-    if marker.exists():
-        try:
-            rec = json.loads(marker.read_text())
-            _check("sync_hook_delivery", WARN,
-                   f"hook POST failed at {rec.get('at', '?')} ({rec.get('event', '?')}): "
-                   f"{str(rec.get('error', ''))[:120]} — indexing/classify may be stale")
-        except ValueError:
-            _check("sync_hook_delivery", WARN, "unreadable sync-hook-last-error marker present")
-    else:
+    try:
+        rec = json.loads(marker.read_text())
+        events = rec.get("events")
+        if not isinstance(events, dict):
+            # Legacy flat format.
+            events = {rec.get("event", "?"): rec} if rec.get("event") else {}
+        parts = [
+            f"{name} at {d.get('at', '?')}: {str(d.get('error', ''))[:100]}"
+            for name, d in sorted(events.items())
+        ]
+        _check("sync_hook_delivery", WARN,
+               "hook POST failure(s) — indexing/classify may be stale: " + "; ".join(parts))
+    except FileNotFoundError:
         _check("sync_hook_delivery", OK)
+    except (ValueError, AttributeError, TypeError):
+        _check("sync_hook_delivery", WARN, "unreadable sync-hook-last-error marker present")
 
     bootstrap = config.DATA_DIR / "bootstrap-token"
     if bootstrap.exists():

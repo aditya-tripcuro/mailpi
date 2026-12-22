@@ -256,3 +256,38 @@ def test_caller_errors_audit_422_not_500(fresh_db, monkeypatch):
         ("mcp:read_message_by_mid", 422),
         ("mcp:search_messages", 422),
     ]
+
+
+def test_lock_contention_does_not_hide_last_run(fresh_db, tmp_path, monkeypatch):
+    """A lock-held skip must leave the recorded last-run untouched — a cron
+    agent polling index_status during contention still sees the prior run
+    (and any crash recorded in it)."""
+    import fcntl
+    import json as _json
+
+    from mailpi import config
+
+    monkeypatch.setattr("mailpi.accounts.list_real_account_names", lambda: [])
+    first = search_run()
+
+    import mailpi.search as _s
+
+    monkeypatch.setattr(config, "INDEX_LOCK_PATH", tmp_path / "lock")
+    held = open(tmp_path / "lock", "w")
+    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        res = _s.run_index_pass()
+        assert res.get("reason", "").startswith("index lock held")
+    finally:
+        fcntl.flock(held, fcntl.LOCK_UN)
+        held.close()
+
+    with fresh_db.get_conn() as conn:
+        rec = _json.loads(fresh_db.get_setting(conn, _s.INDEX_RUN_KEY))
+    assert rec["error"] is None and rec["skipped"] is False  # prior run intact
+
+
+def search_run():
+    import mailpi.search as _s
+
+    return _s.run_index_pass()

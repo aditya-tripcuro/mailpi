@@ -427,3 +427,63 @@ def test_capped_same_mtime_group_drains_across_passes(fresh_db, tmp_path):
     # And once drained, further passes do no work.
     r_final = search._index_folders(["Acct"], since_watermark=True, max_files=None)
     assert r_final["indexed"] == 0
+
+
+def test_clock_step_rescan_clears_tie_cursor(fresh_db, tmp_path):
+    """Regression (review round 2): a clock-step full rescan must clear the
+    stale tie cursor, or files at the old watermark's mtime are suppressed
+    by keys already 'processed' at that mtime."""
+    import os
+    import time as _t
+
+    root = tmp_path / "Mail"
+    cur = root / "Acct" / "INBOX" / "cur"
+    (cur).mkdir(parents=True, exist_ok=True)
+    p = _write_eml(cur, "1.a:2,S", _mk(body="step-rescan-term", msgid="<sr@x>"))
+    now = _t.time()
+    os.utime(p, (now, now))
+    assert search._index_folders(["Acct"], since_watermark=True, max_files=None)["indexed"] == 1
+    wm_key = "search_scan_ts:Acct:INBOX"
+
+    # Simulate the clock having been AHEAD of the files: wm above subdir
+    # mtimes triggers the guard on the next pass.
+    with fresh_db.get_conn() as conn:
+        fresh_db.set_setting(conn, wm_key, repr(float(now + 3600)))
+    os.utime(cur, (now, now))
+
+    r = search._index_folders(["Acct"], since_watermark=True, max_files=None)
+    # The rescan re-attempts the file even though its key was already in the
+    # tie cursor at the (bogus) watermark.
+    assert r["indexed"] == 1
+    # And the watermark came back down to the file's real mtime.
+    wm = float(search.db.get_setting_global(wm_key) or 0)
+    assert abs(wm - now) < 5
+
+
+def test_unreadable_file_stops_folder_and_retries(fresh_db, tmp_path):
+    """Regression (review round 2): a transient read failure must not advance
+    the watermark past a message that never entered the index — the folder
+    stops there and retries it on the next pass."""
+    import os
+
+    root = tmp_path / "Mail"
+    cur = root / "Acct" / "INBOX" / "cur"
+    p1 = _write_eml(cur, "1.a:2,S", _mk(body="unreadable-1", msgid="<u1@x>"))
+    p2 = _write_eml(cur, "2.b:2,S", _mk(body="unreadable-2", msgid="<u2@x>"))
+    p3 = _write_eml(cur, "3.c:2,S", _mk(body="unreadable-3", msgid="<u3@x>"))
+
+    os.chmod(p2, 0o000)  # unreadable to the test user
+    try:
+        r1 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
+        assert r1["indexed"] == 1  # file 1 only; stopped at the unreadable one
+        wm_key = "search_scan_ts:Acct:INBOX"
+        wm = float(search.db.get_setting_global(wm_key) or 0)
+        mtime2 = os.stat(p2).st_mtime
+        assert wm < mtime2  # watermark did NOT move past the failed file
+    finally:
+        os.chmod(p2, 0o644)
+
+    r2 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
+    assert r2["indexed"] == 2  # files 2 and 3 recovered
+    res = search.search_messages("unreadable-2")
+    assert res["total"] == 1  # the recovered message is searchable

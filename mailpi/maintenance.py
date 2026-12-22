@@ -485,9 +485,13 @@ def _sync_hook_last_error() -> dict | None:
     except OSError:
         return None
     try:
-        return json.loads(raw)
+        rec = json.loads(raw)
     except ValueError:
         return {"error": raw[:500]}
+    # Nested per-event format: report only events that are still failures —
+    # a successful stop POST clears the whole file, so anything present here
+    # is unacknowledged.
+    return rec
 
 
 def _inbox_stats(account: str, *, newer_than: float = 0.0) -> dict:
@@ -501,16 +505,22 @@ def _inbox_stats(account: str, *, newer_than: float = 0.0) -> dict:
         if not d.is_dir():
             continue
         try:
-            for e in os.scandir(d):
+            entries = list(os.scandir(d))
+        except OSError:
+            continue
+        for e in entries:
+            try:
                 if not e.is_file():
                     continue
                 mt = e.stat().st_mtime
-                if mt > newest:
-                    newest = mt
-                if mt > newer_than:
-                    recent += 1
-        except OSError:
-            continue
+            except OSError:
+                # One file vanishing mid-scan (concurrent new/ -> cur/ rename,
+                # prune) must not abort the rest of the directory.
+                continue
+            if mt > newest:
+                newest = mt
+            if mt > newer_than:
+                recent += 1
     return {"newest_mtime": int(newest) if newest else None, "newer_than": recent}
 
 
@@ -524,6 +534,7 @@ def index_status(*, refresh: bool = False) -> dict:
     now = int(time.time())
     cached_accounts = None
     cached_at = None
+    cached_rows = None
     if not refresh:
         try:
             with db.get_conn() as conn:
@@ -531,8 +542,10 @@ def index_status(*, refresh: bool = False) -> dict:
             if raw:
                 cached = _json.loads(raw)
                 if now - int(cached.get("computed_at", 0)) < INDEX_STATUS_CACHE_TTL_S:
-                    cached_accounts = cached.get("accounts")
-                    cached_at = cached.get("computed_at")
+                    if cached.get("accounts"):
+                        cached_accounts = cached["accounts"]
+                        cached_at = cached.get("computed_at")
+                        cached_rows = cached.get("rows")
         except (ValueError, TypeError, KeyError):
             pass
 
@@ -586,9 +599,18 @@ def index_status(*, refresh: bool = False) -> dict:
                 "newest_indexed_at": newest_indexed,
             })
 
+    if cached_accounts is not None:
+        index_rows = cached_rows
+    else:
+        # Cheap COUNT only — db.index_stats() would SUM(LENGTH(body)) and
+        # GROUP BY across the whole index on every call.
+        with db.get_conn() as conn:
+            index_rows = int(conn.execute(
+                "SELECT COUNT(*) FROM messages").fetchone()[0])
+
     report = {
         "computed_at": now,
-        "index_rows": db.index_stats()["rows"],
+        "index_rows": index_rows,
         "last_index_run": last_run,
         "sync_hook_last_error": _sync_hook_last_error(),
         "accounts": per_account,
@@ -600,7 +622,7 @@ def index_status(*, refresh: bool = False) -> dict:
         try:
             with db.get_conn() as conn:
                 db.set_setting(conn, INDEX_STATUS_CACHE_KEY, _json.dumps({
-                    "computed_at": now, "accounts": per_account,
+                    "computed_at": now, "accounts": per_account, "rows": index_rows,
                 }))
         except Exception:  # noqa: BLE001 — cache is best-effort
             pass

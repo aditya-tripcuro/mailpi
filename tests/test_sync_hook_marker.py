@@ -42,7 +42,13 @@ def iso(tmp_path):
 
 def _marker(env):
     p = Path(env["MAILPI_DATA_DIR"]) / "sync-hook-last-error"
-    return json.loads(p.read_text()) if p.exists() else None
+    if not p.exists():
+        return None
+    rec = json.loads(p.read_text())
+    events = rec.get("events") or {}
+    if not events and rec.get("event"):  # legacy flat format
+        events = {rec["event"]: rec}
+    return {"at": rec.get("at"), "events": events}
 
 
 def _serve(status: int, connections: int = 1, payload: bytes = b"") -> int:
@@ -76,7 +82,7 @@ def test_missing_token_records_marker(iso):
     r = _run_hook(env, "start")
     assert r.returncode == 0  # never fails the sync unit
     marker = _marker(iso)
-    assert marker is not None and "token" in marker["error"]
+    assert marker is not None and "token" in marker["events"]["start"]["error"]
 
 
 def test_connection_refused_records_marker(iso):
@@ -84,8 +90,8 @@ def test_connection_refused_records_marker(iso):
     r = _run_hook(env, "start")
     assert r.returncode == 0
     marker = _marker(iso)
-    assert marker is not None and marker["event"] == "start"
-    assert marker["base_url"].endswith(":1")
+    ev = marker["events"]["start"]
+    assert ev["base_url"].endswith(":1")
 
 
 def test_success_clears_marker(iso):
@@ -104,7 +110,7 @@ def test_server_error_records_marker(iso):
     r = _run_hook(env, "start")
     assert r.returncode == 0
     marker = _marker(iso)
-    assert marker is not None and marker["event"] == "start"
+    assert marker is not None and "start" in marker["events"]
 
 
 def test_classify_new_failure_distinguished(iso):
@@ -115,4 +121,26 @@ def test_classify_new_failure_distinguished(iso):
     r = _run_hook(env, "stop", "success")
     assert r.returncode == 0
     marker = _marker(iso)
-    assert marker is not None and marker["event"] == "classify-new"
+    assert marker is not None and set(marker["events"]) == {"classify-new"}
+
+
+def test_both_posts_failing_keeps_both_events(iso):
+    """A failing classify-new must never overwrite a still-unacknowledged
+    sync-hook/indexing failure — the marker keeps one entry per event."""
+    env = {**iso, "MAILPI_WEB_PORT": str(_serve(500, connections=2))}
+    r = _run_hook(env, "stop", "success")
+    assert r.returncode == 0
+    marker = _marker(iso)
+    assert set(marker["events"]) == {"stop", "classify-new"}
+
+
+def test_success_clears_even_after_multi_event_marker(iso):
+    env = {**iso, "MAILPI_WEB_PORT": str(_serve(204, connections=2))}
+    Path(iso["MAILPI_DATA_DIR"], "sync-hook-last-error").write_text(json.dumps({
+        "at": "old", "events": {
+            "start": {"at": "t1", "error": "x", "base_url": "u"},
+            "classify-new": {"at": "t2", "error": "y", "base_url": "u"},
+        }}))
+    r = _run_hook(env, "stop", "success")
+    assert r.returncode == 0
+    assert _marker(iso) is None

@@ -280,3 +280,37 @@ def test_repair_backfills_arrival_after_new_to_cur_rename(fresh_db, tmp_path):
     val = conn.execute("SELECT arrival_ts FROM messages").fetchone()[0]
     conn.close()
     assert val is not None
+
+
+def test_index_status_uses_cheap_reads_and_survives_bad_cache(fresh_db, tmp_path, monkeypatch):
+    """index_status must not run db.index_stats()'s full-table aggregates on
+    every call, and a corrupt/null-accounts cache entry must not be served."""
+    from mailpi import db, maintenance
+
+    p = _write_eml(_root(tmp_path) / "Acct" / "INBOX" / "cur", "1.a:2,S",
+                   _mk(body="cheap-term", msgid="<c1@x>"))
+    conn = fresh_db.connect()
+    assert search.index_message(conn, "Acct", "INBOX", "1.a", p)
+    conn.close()
+    monkeypatch.setattr("mailpi.accounts.list_real_account_names", lambda: ["Acct"])
+
+    calls = {"n": 0}
+    real = db.index_stats
+
+    def counting():
+        calls["n"] += 1
+        return real()
+
+    monkeypatch.setattr(maintenance.db, "index_stats", counting)
+    maintenance.index_status(refresh=True)
+    maintenance.index_status()  # served from cache
+    assert calls["n"] == 0  # never touches the aggregate query
+
+    # A null-accounts cache entry is recomputed, not served.
+    with fresh_db.get_conn() as conn:
+        fresh_db.set_setting(conn, maintenance.INDEX_STATUS_CACHE_KEY,
+                             '{"computed_at": %d, "accounts": null, "rows": 5}'
+                             % int(search.time.time()))
+    rep = maintenance.index_status()
+    assert rep.get("accounts_cached") is not True
+    assert isinstance(rep["accounts"], list)

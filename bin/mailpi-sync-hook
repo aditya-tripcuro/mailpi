@@ -53,17 +53,34 @@ def _marker_path() -> Path:
     return Path(data_dir) / "sync-hook-last-error"
 
 
+def _read_marker():
+    try:
+        return json.loads(_marker_path().read_text())
+    except (OSError, ValueError):
+        return None
+
+
 def _write_marker(event: str, error: str) -> None:
     """Record a failed/undeliverable hook POST so the staleness that follows is
-    *visible* (index_status / mailpi-doctor read this). Atomic write via a
-    PID-scoped temp name (systemd can overlap ExecStartPre/ExecStopPost invocations);
-    a failure here must never break the sync unit, so all errors are swallowed."""
-    payload = json.dumps({
-        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "event": event,
-        "base_url": _base_url(),
-        "error": error[:500],
-    })
+    *visible* (index_status / mailpi-doctor read this). One marker file holds
+    the last failure PER EVENT ("start", "stop", "classify-new") so a failing
+    classify-new can never overwrite a still-unacknowledged sync-hook/indexing
+    failure. Atomic write via a PID-scoped temp name (systemd can overlap
+    ExecStartPre/ExecStopPost invocations); a failure here must never break
+    the sync unit, so all errors are swallowed."""
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    prev = _read_marker() or {}
+    events = prev.get("events")
+    if not isinstance(events, dict):
+        # Legacy flat format {"at","event","base_url","error"} — carry it over.
+        events = {}
+        if prev.get("event"):
+            events[prev["event"]] = {
+                "at": prev.get("at"), "error": prev.get("error"),
+                "base_url": prev.get("base_url"),
+            }
+    events[event] = {"at": now, "error": error[:500], "base_url": _base_url()}
+    payload = json.dumps({"at": now, "events": events})
     try:
         p = _marker_path()
         p.parent.mkdir(parents=True, exist_ok=True)

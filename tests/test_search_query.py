@@ -152,3 +152,22 @@ def test_translate_query_drops_mixed_colon_tokens(monkeypatch):
     assert himalaya.translate_query("from amazon") == "from amazon"
     # Single-token colon shortcuts still translate.
     assert himalaya.translate_query("from:amazon") == "from amazon"
+
+
+def test_bare_and_unknown_colon_filters_raise():
+    """Trailing-colon and unknown colon-form filters must fail loud — never
+    silently become literal FTS text (a search for '"1h"' reads as results,
+    not as an error)."""
+    for bad in ("x since:", "x after:", "x before:", "x until:",
+                "x account:", "x folder:", "x from:", "x body:"):
+        with pytest.raises(search.QueryFilterError):
+            search.parse_query(bad)
+    with pytest.raises(search.QueryFilterError):
+        search.parse_query("x received:1h")     # unknown filter field
+    with pytest.raises(search.QueryFilterError):
+        search.parse_query("x account:\"\"")     # supplied but empty
+    with pytest.raises(search.QueryFilterError):
+        search.parse_query("x from:\"\"")
+    # Quoting makes colon-ish text a literal term again.
+    match, _ = search.parse_query('"https://example.com"')
+    assert "example.com" in match

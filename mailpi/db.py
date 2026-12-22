@@ -1854,8 +1854,12 @@ _SEARCH_COLS = (
 # Window bounds compare the *arrival* clock first (messages.arrival_ts, the
 # mbsync delivery/download mtime agents actually mean by "the last hour") and
 # fall back to the RFC Date:-derived date_ts for rows indexed before arrival
-# existed. Written as an OR over two indexed columns so SQLite can use
-# idx_messages_arrival_ts / idx_messages_date_ts instead of scanning.
+# existed. Written as an OR over two indexed columns so SQLite can use a
+# MULTI-INDEX OR over idx_messages_arrival_ts / idx_messages_date_ts instead
+# of scanning once idx_messages_arrival_ts exists (built OFFLINE by
+# bin/mailpi-index --repair — before that, windowed queries scan; the
+# COALESCE-free OR form still lets the optimizer pick per-branch indexes,
+# though ORDER BY on the effective timestamp temp-sorts the matched rows).
 _AFTER_SQL = "(m.arrival_ts >= :after_ts OR (m.arrival_ts IS NULL AND m.date_ts >= :after_ts))"
 _BEFORE_SQL = "(m.arrival_ts < :before_ts OR (m.arrival_ts IS NULL AND m.date_ts < :before_ts))"
 

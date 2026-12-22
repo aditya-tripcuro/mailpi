@@ -250,9 +250,16 @@ def index_message(conn, account: str, disk_folder: str, maildir_key: str, path: 
     stored as ``arrival_ts``, the arrival clock window filters prefer over the
     RFC Date: header. Triggers propagate the change to messages_fts
     automatically. Robust to a single malformed/oversized message (logs +
-    returns False)."""
+    returns False). A file that cannot be READ (vanished mid-scan, EIO,
+    perms) raises OSError — callers stop the folder and retry it on a later
+    pass rather than advancing the watermark past a message that never
+    entered the index."""
     try:
         raw = path.read_bytes()
+    except OSError as exc:
+        log.warning("index_message: unreadable %s: %s", path, exc)
+        raise
+    try:
         msg = maildir.parse_bytes(raw)
         fields = extract_index_fields(msg)
         size = len(raw)
@@ -379,6 +386,10 @@ def _index_folders(
                         "index: %s/%s clock stepped backward (cur/new mtimes below"
                         " watermark) — full folder rescan", account, disk_folder,
                     )
+                    # A rescan revisits everything from zero: the stale tie
+                    # cursor (keys already processed at the OLD watermark)
+                    # must not suppress files at/inside the old group.
+                    stored_tie = None
                 else:
                     # -1µs band so files at EXACTLY the watermark mtime (a
                     # same-mtime tie group cut by a previous capped run) are
@@ -395,8 +406,7 @@ def _index_folders(
                 # key tiebreak makes same-mtime groups deterministic, so the
                 # tie cursor can resume inside one across passes.
                 entries.sort(key=lambda e: (e[2], e[0]))
-            cut = None  # index of the first unprocessed entry, if capped
-            last_processed = None  # (maildir_key, mtime) of the last attempted entry
+            last_processed = None  # (maildir_key, mtime) of the last successful entry
             pending = 0
             batch_start = 0  # first entry of the current (uncommitted) batch
             conn = db.connect()
@@ -408,7 +418,12 @@ def _index_folders(
                         # Already processed in a previous capped pass that
                         # stopped inside this same-mtime group — resume past it.
                         continue
-                    last_processed = (maildir_key, mtime)
+
+                    def _resume_before_i():
+                        """The entry at i was NOT processed: roll the resume
+                        point back to the last committed boundary."""
+                        return (entries[i - 1][0], entries[i - 1][2]) if i > 0 else None
+
                     try:
                         ok = index_message(conn, account, disk_folder, maildir_key, path, mtime=mtime)
                     except sqlite3.OperationalError as exc:
@@ -419,12 +434,7 @@ def _index_folders(
                             "index: %s/%s busy at %s, deferring %d file(s): %s",
                             account, disk_folder, path.name, len(entries) - i, exc,
                         )
-                        cut = i
-                        # The busy entry i itself was NOT processed: resume
-                        # from the last committed boundary.
-                        last_processed = (
-                            (entries[i - 1][0], entries[i - 1][2]) if i > 0 else None
-                        )
+                        last_processed = _resume_before_i()
                         try:
                             conn.execute("COMMIT")
                         except sqlite3.OperationalError:
@@ -433,7 +443,6 @@ def _index_folders(
                             except Exception:
                                 pass
                             indexed -= pending
-                            cut = batch_start
                             # Rollback: only batches committed BEFORE the open
                             # one survived — walk the resume point back to the
                             # last committed boundary.
@@ -443,11 +452,40 @@ def _index_folders(
                             )
                         pending = 0
                         break
+                    except OSError as exc:
+                        # Unreadable file (vanished mid-scan, EIO, perms):
+                        # retrying on a later pass is the only safe move, so
+                        # stop WITHOUT advancing the resume point past it.
+                        log.warning(
+                            "index: %s/%s unreadable %s, deferring %d file(s): %s",
+                            account, disk_folder, path.name, len(entries) - i, exc,
+                        )
+                        last_processed = _resume_before_i()
+                        try:
+                            conn.execute("COMMIT")
+                        except sqlite3.OperationalError:
+                            try:
+                                conn.execute("ROLLBACK")
+                            except Exception:
+                                pass
+                            indexed -= pending
+                            last_processed = (
+                                (entries[batch_start - 1][0], entries[batch_start - 1][2])
+                                if batch_start > 0 else None
+                            )
+                        pending = 0
+                        break
                     if ok:
                         indexed += 1
                         pending += 1
+                        last_processed = (maildir_key, mtime)
                         if progress is not None:
                             progress(indexed, path)
+                    # ok is False for a malformed/oversized message: permanent —
+                    # logged inside index_message, the folder continues. The
+                    # resume point deliberately does not advance to it, but a
+                    # later successful file may: malformed mail never enters
+                    # the index either way.
                     if pending >= batch:
                         conn.execute("COMMIT")
                         # Truncate the WAL every batch during a FULL BACKFILL so
@@ -469,7 +507,6 @@ def _index_folders(
                         batch_start = i + 1
                     if max_files is not None and indexed >= max_files:
                         stop = True
-                        cut = i + 1
                         break
                 if conn.in_transaction:
                     conn.execute("COMMIT")
@@ -502,7 +539,12 @@ def _index_folders(
                 rescanned = since == 0.0 and stored_wm > 0.0
                 if advanced or rescanned:
                     db.set_setting_global(wm_key, repr(float(new_wm)))
-                db.set_setting_global(tie_wm_key, last_key)
+                # The tie cursor only ever moves FORWARD within its mtime: a
+                # file re-listed from the 1µs band below the watermark must
+                # not regress the cursor and reopen finished work.
+                if advanced or rescanned or (new_wm == stored_wm
+                        and (stored_tie is None or last_key > stored_tie)):
+                    db.set_setting_global(tie_wm_key, last_key)
             if stop:
                 break
     return {"indexed": indexed, "folders": folders, "skipped": False}
@@ -554,14 +596,23 @@ def run_index_pass(*, record: bool = True) -> dict:
     try:
         try:
             config.INDEX_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-            lock_fh = open(config.INDEX_LOCK_PATH, "w")  # noqa: SIM115 — process lifetime
+            # Append mode: never truncate a lock file other processes hold.
+            lock_fh = open(config.INDEX_LOCK_PATH, "a")  # noqa: SIM115 — process lifetime
             fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        except BlockingIOError:
+            # Lock genuinely held by another index pass. Leave the recorded
+            # last-run untouched: a contention skip must not hide a prior
+            # worker crash (index_status reads that record).
             log.info("index pass: lock held (%s) — skipping", config.INDEX_LOCK_PATH)
+            return {"indexed": 0, "folders": 0, "skipped": True,
+                    "reason": "index lock held by another process"}
+        except OSError as exc:
+            # Permission/parent-dir problems are config errors, not contention.
+            log.warning("index pass: cannot open lock %s: %s", config.INDEX_LOCK_PATH, exc)
             result = {"indexed": 0, "folders": 0, "skipped": True,
-                      "reason": "index lock held by another process"}
+                      "reason": f"index lock unavailable: {exc}"}
             if record:
-                _record_run(result, started)
+                _record_run(result, started, error=f"lock unavailable: {exc}")
             return result
         from . import accounts as accounts_mod
 
@@ -784,7 +835,10 @@ _FTS_FIELDS = {"from": "from_text", "to": "to_text", "subject": "subject", "body
 # field: prefixes pulled out as structured SQL filters
 _META_FIELDS = {"account", "folder", "after", "before", "since", "until"}
 
-_TOKEN_RE = re.compile(r'(\w+):"([^"]*)"|(\w+):(\S+)|"([^"]*)"|(\S+)')
+# `field:` with an empty value (trailing colon before whitespace/EOL) is a
+# distinct alternative so it can be rejected loudly instead of slipping
+# through as literal text.
+_TOKEN_RE = re.compile(r'(\w+):"([^"]*)"|(\w+):(?=\s|$)|(\w+):(\S+)|"([^"]*)"|(\S+)')
 
 
 class QueryFilterError(ValueError):
@@ -873,9 +927,15 @@ def parse_query(raw: str, *, now: int | None = None) -> tuple[str, dict]:
     filters: dict = {"account": None, "folder": None, "after_ts": None, "before_ts": None}
     fts_parts: list[str] = []
     for m in _TOKEN_RE.finditer(raw or ""):
-        fld_q, val_q, fld, val, phrase, bare = m.groups()
+        fld_q, val_q, fld_empty, fld, val, phrase, bare = m.groups()
         if fld_q is not None:
             field, value = fld_q.lower(), val_q
+        elif fld_empty is not None:
+            # `since:` / `account:` with nothing after the colon: a supplied
+            # filter with no value — fail loud, never treat as literal text.
+            raise QueryFilterError(
+                f"filter {fld_empty.lower()!r}: has an empty value"
+            )
         elif fld is not None:
             field, value = fld.lower(), val
             is_quoted = False
@@ -890,20 +950,32 @@ def parse_query(raw: str, *, now: int | None = None) -> tuple[str, dict]:
             fts_parts.append(value)
             continue
         if field in _META_FIELDS:
-            if field == "account":
-                filters["account"] = value
-            elif field == "folder":
-                filters["folder"] = value
+            if field in ("account", "folder"):
+                if not value:
+                    raise QueryFilterError(f"filter {field}: has an empty value")
+                filters[field] = value
             elif field in ("after", "since"):
                 filters["after_ts"] = _resolve_window_value(value, now=now)
             elif field in ("before", "until"):
                 filters["before_ts"] = _resolve_window_value(value, now=now, end=True)
             continue
         if field in _FTS_FIELDS:
+            if not value:
+                raise QueryFilterError(f"filter {field}: has an empty value")
             col = _FTS_FIELDS[field]
             # phrase values may contain spaces → keep as one quoted phrase
             fts_parts.append(f"{col}:{_fts_quote(value)}")
             continue
+        if field is not None:
+            # Colon syntax is THIS grammar's shorthand (himalaya's own syntax
+            # is space-separated), so an unknown field: is a caller mistake —
+            # rejecting beats silently searching for the value as text.
+            # Quote the term ("https://x") if you really want literal text.
+            raise QueryFilterError(
+                f"unsupported filter {field!r}: — known filters: "
+                "from: to: subject: body: account: folder: after: before: "
+                "since: until:"
+            )
         # bare / quoted free text
         if " " in value:
             fts_parts.append('"' + value.replace('"', '""') + '"')

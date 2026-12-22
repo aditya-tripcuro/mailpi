@@ -55,12 +55,18 @@ def _presented_token() -> str | None:
         return secret
     p = config.MCP_AGENT_TOKEN_PATH
     nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)  # a FIFO at the path must not hang us
     try:
-        fd = os.open(p, os.O_RDONLY | nofollow)
+        fd = os.open(p, os.O_RDONLY | nofollow | nonblock)
     except OSError:
         return None
     try:
+        import stat as _stat
+
         st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode):
+            _diag(f"agent token file {p} is not a regular file — refusing")
+            return None
         if st.st_mode & 0o077:
             _diag(
                 f"agent token file {p} is group/world-readable "

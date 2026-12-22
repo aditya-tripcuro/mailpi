@@ -67,21 +67,22 @@ def main() -> int:
     ap.add_argument("--account", help="Only (re)index this account.")
     ap.add_argument("--rebuild", action="store_true", help="Wipe the index before building.")
     ap.add_argument("--reconcile", action="store_true", help="Drop rows whose .eml no longer exists.")
-    ap.add_argument("--stats", action="store_true", help="Print index stats and exit.")
-    ap.add_argument("--prepass", action="store_true",
-                    help="Record stable ids + every on-disk copy; safe while the web app runs.")
-    ap.add_argument("--run-once", action="store_true",
-                    help="One bounded incremental pass (watermark-gated, capped) — "
-                         "the mode the mailpi-index.timer runs every 5 minutes.")
-    ap.add_argument("--repair", action="store_true",
-                    help="Poison-date repair + arrival_ts backfill + window index "
-                         "(batched, idempotent; run once after upgrading — the "
-                         "final CREATE INDEX holds SQLite's write lock for its "
-                         "duration, so run it soon after deploy, off-peak).")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--stats", action="store_true", help="Print index stats and exit.")
+    mode.add_argument("--prepass", action="store_true",
+                      help="Record stable ids + every on-disk copy; safe while the web app runs.")
+    mode.add_argument("--run-once", action="store_true",
+                      help="One bounded incremental pass (watermark-gated, capped) — "
+                           "the mode the mailpi-index.timer runs every 5 minutes. "
+                           "Ignores --account/--rebuild/--reconcile.")
+    mode.add_argument("--repair", action="store_true",
+                      help="Poison-date repair + arrival_ts backfill + window indexes "
+                           "(batched, idempotent; run once after upgrading — the "
+                           "CREATE INDEXes hold SQLite's write lock for their "
+                           "duration, so run it soon after deploy, off-peak). "
+                           "Ignores --account/--rebuild/--reconcile.")
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
     args = ap.parse_args()
-    if args.run_once and args.repair:
-        ap.error("--run-once and --repair are separate modes — pick one")
     if (args.run_once or args.repair) and args.account:
         ap.error("--account only applies to full backfill/prepass modes")
 

@@ -4,12 +4,13 @@ After=mailpi-web.service
 
 [Service]
 Type=oneshot
-# flock: the web app's index worker (search.run_index_pass) takes THIS SAME
-# lock file non-blocking, so timer runs and worker runs exclude each other
-# instead of colliding on SQLite's busy timeout. -E 0 = exit 0 when the lock
-# is held (skip silently — a timer overlap is not a failure) and never stack
-# behind the nightly maintenance/VACUUM run.
-ExecStart=/usr/bin/flock -n -E 0 %h/.config/mailpi/mailpi-index.lock %h/mailpi-live/bin/mailpi-index --run-once
+# NOTE: no flock wrapper here on purpose. bin/mailpi-index --run-once (via
+# search.run_index_pass) acquires %h/.config/mailpi/mailpi-index.lock itself,
+# non-blocking, and exits 0 when it's held — the same lock the web app's
+# worker takes. Wrapping it in flock(1) too would double-lock the same file
+# from one process (separate open file descriptions conflict) and the timer
+# would skip every run. Add -v for visibility if debugging.
+ExecStart=%h/mailpi-live/bin/mailpi-index --run-once
 Nice=10
 IOSchedulingClass=idle
 TimeoutStartSec=900
