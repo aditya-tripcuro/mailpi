@@ -86,3 +86,17 @@ def test_api_index_status_requires_and_allows_read(client, fresh_db):
     r2 = client.get("/api/index-status", headers=_auth(plaintext))
     assert r2.status_code == 200
     assert "accounts" in r2.json()
+
+
+def test_index_flag_combinations_rejected(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    bin_ = Path(__file__).resolve().parent.parent / "bin" / "mailpi-index"
+    for args in (["--run-once", "--repair"], ["--run-once", "--stats"],
+                 ["--repair", "--prepass"], ["--run-once", "--account", "x"],
+                 ["--repair", "--account", "y"]):
+        r = subprocess.run([sys.executable, str(bin_), *args],
+                           capture_output=True, text=True, timeout=60)
+        assert r.returncode == 2, (args, r.stderr)

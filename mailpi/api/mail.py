@@ -62,13 +62,13 @@ def _normalize_to(to) -> list[str]:
         items = [str(x) for x in to]
     else:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="'to' must be a string or list of strings",
         )
     items = [s.strip() for s in items if isinstance(s, str) and s.strip()]
     if not items:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="'to' must contain at least one recipient",
         )
     return items
@@ -112,12 +112,12 @@ async def list_envelopes(
 ) -> dict:
     if page < _MIN_PAGE:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"page must be >= {_MIN_PAGE}",
         )
     if size < _MIN_SIZE or size > _MAX_SIZE:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"size must be between {_MIN_SIZE} and {_MAX_SIZE}",
         )
     _ensure_account(account)
@@ -134,7 +134,7 @@ async def list_envelopes(
         # Fail loud with a dedicated envelope code — an untranslatable filter
         # must never silently return an unfiltered newest-N listing.
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail={"error": "unsupported_query", "detail": str(exc)},
         ) from exc
     except himalaya.HimalayaError as exc:
@@ -207,12 +207,12 @@ async def search(
     """
     if limit < _MIN_SIZE or limit > _MAX_SIZE:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"limit must be between {_MIN_SIZE} and {_MAX_SIZE}",
         )
     if offset < 0:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="offset must be >= 0",
         )
     try:
@@ -230,7 +230,7 @@ async def search(
         # Fail loud with the envelope code surfaced via detail (see main.py's
         # 422 mapping) — an invalid filter never silently unfilters.
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail={"error": "unsupported_query", "detail": str(exc)},
         ) from exc
 
@@ -271,7 +271,7 @@ async def messages_in_thread(
     """Return the full envelope list for a thread, sorted oldest -> newest."""
     if size < _MIN_SIZE or size > _MAX_SIZE:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"size must be between {_MIN_SIZE} and {_MAX_SIZE}",
         )
     _ensure_account(account)
@@ -317,7 +317,7 @@ async def get_thread(
     """Return a single thread (metadata + envelopes oldest -> newest)."""
     if size < _MIN_SIZE or size > _MAX_SIZE:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"size must be between {_MIN_SIZE} and {_MAX_SIZE}",
         )
     _ensure_account(account)
@@ -493,7 +493,7 @@ async def do_flag(
 ) -> dict:
     if flag not in _VALID_FLAGS:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"flag must be one of {sorted(_VALID_FLAGS)}",
         )
     _ensure_account(account)
@@ -592,7 +592,7 @@ class BulkTrashSpamBody(BaseModel):
 
 def _no_kind_folder(kind: str, account: str) -> HTTPException:
     return HTTPException(
-        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         detail=f"no {kind} folder found in {account}",
     )
 
@@ -690,7 +690,7 @@ async def bulk_flag_route(
 ) -> dict:
     if body.flag not in _VALID_FLAGS:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"flag must be one of {sorted(_VALID_FLAGS)}",
         )
     _ensure_account(body.account)
@@ -1002,7 +1002,7 @@ async def _send_draft(draft: dict) -> dict:
     bcc = list(draft.get("bcc") or [])
     if not (to or cc or bcc):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="draft has no recipients",
         )
     # Build the body string. We piggy-back on do_send for the common path
@@ -1198,7 +1198,7 @@ async def upload_draft_attachments(
 
     if not files:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="no files supplied",
         )
 
@@ -1361,7 +1361,7 @@ async def _send_draft_with_attachments(
     bcc = list(draft.get("bcc") or [])
     if not (to or cc or bcc):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="draft has no recipients",
         )
     _ensure_account(account)

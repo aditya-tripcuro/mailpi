@@ -291,3 +291,32 @@ def search_run():
     import mailpi.search as _s
 
     return _s.run_index_pass()
+
+
+def test_token_file_refuses_symlink_and_fifo(fresh_db, monkeypatch, tmp_path):
+    """O_NOFOLLOW rejects a symlinked token file; O_NONBLOCK + S_ISREG reject
+    a FIFO at the path (a hanging open would stall every tool call)."""
+    import os as _os
+    import stat as _stat
+
+    from mailpi import config
+
+    monkeypatch.delenv("MAILPI_MCP_TOKEN", raising=False)
+    tok = tokens.mint(label="linker", scope="read")["plaintext"]
+    real = tmp_path / "cfg" / "real.token"
+    real.parent.mkdir(parents=True, exist_ok=True)
+    real.write_text(tok)
+    real.chmod(0o600)
+
+    link = tmp_path / "cfg" / "agent.token"
+    _os.symlink(real, link)
+    monkeypatch.setattr(config, "MCP_AGENT_TOKEN_PATH", link)
+    with pytest.raises(mcp_server.McpAuthError):
+        asyncio.run(mcp_server.list_accounts())  # symlink → no token → refused
+
+    fifo = tmp_path / "cfg" / "agent.token"
+    link.unlink()
+    _os.mkfifo(fifo, 0o600)
+    monkeypatch.setattr(config, "MCP_AGENT_TOKEN_PATH", fifo)
+    with pytest.raises(mcp_server.McpAuthError):
+        asyncio.run(mcp_server.list_accounts())  # FIFO → refused, no hang

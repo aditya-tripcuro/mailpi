@@ -347,6 +347,7 @@ def _index_folders(
     batch = max(1, int(config.SEARCH_INDEX_BATCH))
     indexed = 0
     folders = 0
+    deferred = 0  # folder-level deferrals (unreadable/busy) this run
     stop = False
     for account in account_names:
         if stop:
@@ -395,7 +396,21 @@ def _index_folders(
                     # same-mtime tie group cut by a previous capped run) are
                     # re-listed; the tie cursor below skips the already-done ones.
                     since = max(0.0, stored_wm - 1e-6)
-            entries = list(maildir.iter_messages(folder_dir, since_mtime=since))
+            try:
+                entries = list(maildir.iter_messages(
+                    folder_dir, since_mtime=since,
+                    strict_mtime=since_watermark,
+                ))
+            except OSError as exc:
+                # A file stat() failed mid-listing (vanished/EIO): this folder
+                # must not advance its watermark past mail it never saw.
+                # Defer the whole folder; the rest of the run continues.
+                log.warning(
+                    "index: %s/%s unreadable during scan, deferring folder: %s",
+                    account, disk_folder, exc,
+                )
+                deferred += 1
+                continue
             if since_watermark:
                 # Process oldest-first so a capped (max_files) run can advance
                 # the watermark to exactly what it processed. Streaming in raw
@@ -461,6 +476,7 @@ def _index_folders(
                             account, disk_folder, path.name, len(entries) - i, exc,
                         )
                         last_processed = _resume_before_i()
+                        deferred += 1
                         try:
                             conn.execute("COMMIT")
                         except sqlite3.OperationalError:
@@ -547,7 +563,8 @@ def _index_folders(
                     db.set_setting_global(tie_wm_key, last_key)
             if stop:
                 break
-    return {"indexed": indexed, "folders": folders, "skipped": False}
+    return {"indexed": indexed, "folders": folders, "skipped": False,
+            "deferred": deferred}
 
 
 INDEX_RUN_KEY = "index_last_run"  # settings key: JSON record of the latest incremental pass
@@ -628,7 +645,13 @@ def run_index_pass(*, record: bool = True) -> dict:
                 _record_run({"indexed": 0}, started, error=str(exc))
             raise
         if record:
-            _record_run(result, started)
+            error = None
+            if result.get("deferred"):
+                error = (f"{result['deferred']} folder(s) deferred — unreadable or"
+                         " busy mail was NOT indexed; some recent mail may be"
+                         " missing from search results")
+                result["reason"] = error
+            _record_run(result, started, error=error)
         if result.get("indexed"):
             log.info("index pass: %d messages indexed", result["indexed"])
         return result
@@ -853,6 +876,10 @@ class QueryFilterError(ValueError):
 _DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 # 30m / 2h / 1d / 7d / 1h30m / 90s — at least one nonzero component.
 _RELATIVE_RE = re.compile(r"^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$")
+# A window-shaped VALUE after an unknown field: (e.g. "received:1h") — an
+# agent mistake aimed at this grammar's window syntax; rejected loudly while
+# ordinary prose with colons ("Re:", "14:30") stays a literal search term.
+_WINDOW_VALUE_RE = re.compile(r"^(?:\d+(?:\.\d+)?(?:ms|s|m|h|d|w)|\d{4}-\d{2}-\d{2})$")
 
 
 def _resolve_window_value(value: str, *, now: int, end: bool = False) -> int | None:
@@ -930,12 +957,17 @@ def parse_query(raw: str, *, now: int | None = None) -> tuple[str, dict]:
         fld_q, val_q, fld_empty, fld, val, phrase, bare = m.groups()
         if fld_q is not None:
             field, value = fld_q.lower(), val_q
+            is_quoted = True  # value came from quotes — never an operator
         elif fld_empty is not None:
-            # `since:` / `account:` with nothing after the colon: a supplied
-            # filter with no value — fail loud, never treat as literal text.
-            raise QueryFilterError(
-                f"filter {fld_empty.lower()!r}: has an empty value"
-            )
+            empty_name = fld_empty.lower()
+            if empty_name in _META_FIELDS or empty_name in _FTS_FIELDS:
+                # `since:` / `account:` with nothing after the colon: a
+                # supplied filter with no value — fail loud, never treat as
+                # literal text.
+                raise QueryFilterError(f"filter {empty_name!r}: has an empty value")
+            # Prose like "Re:" / "Fwd:" — an ordinary search term.
+            fts_parts.append(_fts_quote(fld_empty + ":"))
+            continue
         elif fld is not None:
             field, value = fld.lower(), val
             is_quoted = False
@@ -967,15 +999,16 @@ def parse_query(raw: str, *, now: int | None = None) -> tuple[str, dict]:
             fts_parts.append(f"{col}:{_fts_quote(value)}")
             continue
         if field is not None:
-            # Colon syntax is THIS grammar's shorthand (himalaya's own syntax
-            # is space-separated), so an unknown field: is a caller mistake —
-            # rejecting beats silently searching for the value as text.
-            # Quote the term ("https://x") if you really want literal text.
-            raise QueryFilterError(
-                f"unsupported filter {field!r}: — known filters: "
-                "from: to: subject: body: account: folder: after: before: "
-                "since: until:"
-            )
+            # Unknown colon-form. Window-shaped values ("received:1h",
+            # "before:2026-01-01") are agent mistakes aimed at this grammar —
+            # fail loud rather than silently search for the literal. Anything
+            # else (prose "Re:", times "14:30", URLs) is an ordinary term.
+            if _WINDOW_VALUE_RE.match(value) or _DATE_RE.match(value):
+                raise QueryFilterError(
+                    f"unsupported time filter {field + ':' + value!r} — use "
+                    "since:/after:/before:/until: (e.g. since:1h)"
+                )
+            fts_parts.append(_fts_quote(f"{field}:{value}"))
         # bare / quoted free text
         if " " in value:
             fts_parts.append('"' + value.replace('"', '""') + '"')
@@ -1043,9 +1076,15 @@ def search_messages(
         now = int(time.time())
     now = int(now)
     match, filters = parse_query(query or "", now=now)
-    if account:
+    # `is not None` + explicit empty check: consistent with after/before — a
+    # supplied-but-empty value is a caller error, never a silent unfilter.
+    if account is not None:
+        if not account.strip():
+            raise QueryFilterError("account filter: has an empty value")
         filters["account"] = account
-    if folder:
+    if folder is not None:
+        if not folder.strip():
+            raise QueryFilterError("folder filter: has an empty value")
         filters["folder"] = folder
     # `is not None` (not truthiness): an explicitly supplied empty value is a
     # caller error and must fail loud, not silently unfilter.
@@ -1180,9 +1219,10 @@ def read_by_mid(mid: str) -> dict | None:
 
 
 def repair_index(*, batch: int = 2000, progress=None) -> dict:
-    """One-time index repairs, safe to run while the web app is up: batched
-    id-range writes, never touches FTS-indexed columns (so no re-indexing),
-    idempotent and resumable. Run via `bin/mailpi-index --repair`:
+    """One-time index repairs, serialized against incremental passes via the
+    same index lock they use. Batched id-range writes, never touches
+    FTS-indexed columns (so no re-indexing), idempotent and resumable. Run
+    via `bin/mailpi-index --repair`:
 
       * NULL out poison ``date_ts``/``date_iso`` rows (<= 0 or > now+2d — the
         same clamp extract_index_fields applies to new rows; the year-2611
@@ -1190,13 +1230,46 @@ def repair_index(*, batch: int = 2000, progress=None) -> dict:
       * backfill ``arrival_ts`` from each row's .eml mtime where still NULL
         (resolved through the same path resolver as reads, so rows whose file
         moved since indexing — new/ -> cur/ — are still found);
-      * CREATE INDEX idx_messages_arrival_ts — deliberately not built in
-        db.migrate() (60s deploy health timeout on a big DB). Note: the index
-        build holds SQLite's write lock for its duration (concurrent WRITERS
-        can hit busy_timeout; readers stay fine under WAL), so run this soon
-        after deploying and before search usage ramps up.
+      * build the window/indexed indexes OFFLINE — deliberately not in
+        db.migrate() (60s deploy health timeout on a big DB):
+          - idx_messages_arrival_ts: serves windowed queries (MULTI-INDEX OR
+            partner of idx_messages_date_ts);
+          - idx_messages_account_indexed: covers index_status's
+            MAX(indexed_at) per account.
+        (Verified via EXPLAIN QUERY PLAN: the per-account window shape uses
+        the account index prefix + temp-sort, so an (account, arrival_ts)
+        composite is NOT built — the planner ignores it.)
+        The CREATE INDEXes hold SQLite's write lock for their duration
+        (concurrent WRITERS can hit busy_timeout; readers stay fine under
+        WAL), so run this soon after deploying, off-peak.
     """
+    import fcntl
+
     db.migrate()
+    # Serialize against the incremental passes (timer + web worker take the
+    # same lock): the CREATE INDEXes hold SQLite's write lock, and a
+    # colliding index pass would just defer anyway.
+    lock_fh = None
+    try:
+        config.INDEX_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+        lock_fh = open(config.INDEX_LOCK_PATH, "a")  # noqa: SIM115 — call duration
+        fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise RuntimeError(
+            "index lock held by another pass — run --repair when the "
+            "mailpi-index.timer / web worker is idle (it skips cleanly)")
+    try:
+        st = _repair_locked(batch=batch, progress=progress)
+    finally:
+        if lock_fh is not None:
+            try:
+                fcntl.flock(lock_fh, fcntl.LOCK_UN)
+            finally:
+                lock_fh.close()
+    return st
+
+
+def _repair_locked(*, batch: int, progress) -> dict:
     st = {"dates_repaired": 0, "arrival_backfilled": 0, "arrival_missing_file": 0,
           "rows_scanned": 0}
     future = int(time.time()) + 172800
@@ -1239,8 +1312,18 @@ def repair_index(*, batch: int = 2000, progress=None) -> dict:
             with db.get_conn() as conn:
                 conn.executemany("UPDATE messages SET arrival_ts=? WHERE id=?", updates)
                 st["arrival_backfilled"] += len(updates)
+    # Index builds sort large intermediate data: pin SQLite's temp files next
+    # to the DB (the default /var/tmp is a small overlay here and fails with
+    # "database or disk is full" mid-build — same hazard as VACUUM, see
+    # maintenance.vacuum_now).
     with db.get_conn() as conn:
+        conn.execute("PRAGMA temp_store = 1")  # FILE
+        conn.execute(f"PRAGMA temp_store_directory = '{config.DB_PATH.parent}'")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_arrival_ts ON messages(arrival_ts)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_account_indexed"
+            " ON messages(account, indexed_at)"
         )
     return st

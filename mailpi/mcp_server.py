@@ -11,9 +11,11 @@ AUTH: every tool requires a bearer token validated against the same
 ``config.MCP_AGENT_TOKEN_PATH`` (default ``~/.config/mailpi/agent.token``,
 chmod 600 — a group/world-readable file is refused). Revocation/expiry takes
 effect mid-session (no per-call caching). Scopes: read tools need ``read``,
-mailbox/entity mutations need ``write``. Every call — success, tool error, or
-rejected token — lands in ``api_audit`` (method ``MCP``), the same trail the
-HTTP surface writes. Diagnostics go to stderr ONLY: stdout is the JSON-RPC
+mailbox/entity mutations need ``write``. Every call that reaches a tool body —
+success, tool error, or rejected token — lands in ``api_audit`` (method
+``MCP``), the same trail the HTTP surface writes. (Calls rejected earlier,
+by the client's own schema validation, never reach this process's tools and
+are only visible client-side.) Diagnostics go to stderr ONLY: stdout is the JSON-RPC
 channel.
 """
 

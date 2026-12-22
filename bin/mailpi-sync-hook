@@ -60,42 +60,76 @@ def _read_marker():
         return None
 
 
+def _marker_lock():
+    """Sidecar lock serializing marker read-modify-write across overlapping
+    systemd invocations (ExecStartPre of cycle N+1 can race ExecStopPost of
+    cycle N); without it one writer's event entry can drop the other's."""
+    import fcntl
+
+    p = _marker_path().with_name(_marker_path().name + ".lock")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(p, "a")  # noqa: SIM115 — call duration
+    fcntl.flock(fh, fcntl.LOCK_EX)
+    return fh
+
+
 def _write_marker(event: str, error: str) -> None:
     """Record a failed/undeliverable hook POST so the staleness that follows is
     *visible* (index_status / mailpi-doctor read this). One marker file holds
     the last failure PER EVENT ("start", "stop", "classify-new") so a failing
     classify-new can never overwrite a still-unacknowledged sync-hook/indexing
-    failure. Atomic write via a PID-scoped temp name (systemd can overlap
-    ExecStartPre/ExecStopPost invocations); a failure here must never break
-    the sync unit, so all errors are swallowed."""
+    failure. Atomic write (PID-scoped temp + rename) under the sidecar lock;
+    ANY failure here must never break the sync unit, so all errors are
+    swallowed."""
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    prev = _read_marker() or {}
-    events = prev.get("events")
-    if not isinstance(events, dict):
-        # Legacy flat format {"at","event","base_url","error"} — carry it over.
-        events = {}
-        if prev.get("event"):
-            events[prev["event"]] = {
-                "at": prev.get("at"), "error": prev.get("error"),
-                "base_url": prev.get("base_url"),
-            }
-    events[event] = {"at": now, "error": error[:500], "base_url": _base_url()}
-    payload = json.dumps({"at": now, "events": events})
+    lock = None
     try:
+        lock = _marker_lock()
+        prev = _read_marker() or {}
+        if not isinstance(prev, dict):
+            prev = {}  # corrupt/non-dict marker: start fresh
+        events = prev.get("events")
+        if not isinstance(events, dict):
+            # Legacy flat format {"at","event","base_url","error"} — carry it over.
+            events = {}
+            if prev.get("event"):
+                events[prev["event"]] = {
+                    "at": prev.get("at"), "error": prev.get("error"),
+                    "base_url": prev.get("base_url"),
+                }
+        events[event] = {"at": now, "error": error[:500], "base_url": _base_url()}
+        payload = json.dumps({"at": now, "events": events})
         p = _marker_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
         tmp.write_text(payload)
         os.replace(tmp, p)
-    except OSError:
+    except Exception:  # noqa: BLE001 — visibility is best-effort
         pass
+    finally:
+        if lock is not None:
+            try:
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            finally:
+                lock.close()
 
 
 def _clear_marker() -> None:
+    lock = None
     try:
+        lock = _marker_lock()
         _marker_path().unlink()
     except OSError:
         pass
+    finally:
+        if lock is not None:
+            try:
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            finally:
+                lock.close()
 
 
 def _post(payload: dict, path: str = "/ui/internal/sync-hook",

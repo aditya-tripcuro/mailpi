@@ -488,18 +488,24 @@ def _sync_hook_last_error() -> dict | None:
         rec = json.loads(raw)
     except ValueError:
         return {"error": raw[:500]}
-    # Nested per-event format: report only events that are still failures —
-    # a successful stop POST clears the whole file, so anything present here
-    # is unacknowledged.
+    if not isinstance(rec, dict):
+        return {"error": str(rec)[:500]}
+    # Nested per-event format: the whole file only exists while a failure is
+    # unacknowledged (a successful stop POST clears it).
     return rec
 
 
-def _inbox_stats(account: str, *, newer_than: float = 0.0) -> dict:
+def _inbox_stats(account: str, *, newer_than: float = 0.0,
+                 tie: tuple[float, str] | None = None) -> dict:
     """One scandir over <account>/INBOX/{cur,new}: newest file mtime and how
-    many files are newer than ``newer_than`` (a cheap unindexed estimate).
+    many files are candidates for "not yet indexed" — newer than the
+    watermark, or AT the watermark but past its tie cursor (a capped
+    same-mtime group can leave unprocessed members at exactly the watermark
+    mtime; without the cursor check they would read as zero lag).
     INBOX-scoped by design — a full-store walk is ~10^5 files here."""
     newest = 0.0
     recent = 0
+    tie_mt, tie_key = tie if tie else (None, None)
     for sub in ("cur", "new"):
         d = maildir.MAILDIR_ROOT / account / "INBOX" / sub
         if not d.is_dir():
@@ -521,6 +527,8 @@ def _inbox_stats(account: str, *, newer_than: float = 0.0) -> dict:
                 newest = mt
             if mt > newer_than:
                 recent += 1
+            elif tie_mt is not None and mt == tie_mt                     and maildir.message_key(e.name) > tie_key:
+                recent += 1
     return {"newest_mtime": int(newest) if newest else None, "newer_than": recent}
 
 
@@ -541,11 +549,15 @@ def index_status(*, refresh: bool = False) -> dict:
                 raw = db.get_setting(conn, INDEX_STATUS_CACHE_KEY)
             if raw:
                 cached = _json.loads(raw)
-                if now - int(cached.get("computed_at", 0)) < INDEX_STATUS_CACHE_TTL_S:
-                    if cached.get("accounts"):
+                age = now - int(cached.get("computed_at", 0))
+                if 0 <= age < INDEX_STATUS_CACHE_TTL_S:
+                    # [] is a valid account list (empty install) — only None
+                    # / corrupt shapes fall through to a recompute.
+                    if isinstance(cached.get("accounts"), list):
                         cached_accounts = cached["accounts"]
                         cached_at = cached.get("computed_at")
-                        cached_rows = cached.get("rows")
+                    if isinstance(cached.get("rows"), int):
+                        cached_rows = cached["rows"]
         except (ValueError, TypeError, KeyError):
             pass
 
@@ -577,11 +589,14 @@ def index_status(*, refresh: bool = False) -> dict:
             with db.get_conn() as conn:
                 wm_raw = db.get_setting(
                     conn, f"search_scan_ts:{name}:INBOX")
+                tie_raw = db.get_setting(
+                    conn, f"search_scan_ts:{name}:INBOX:tie")
             try:
                 acct_wm = float(wm_raw or 0.0)
             except (TypeError, ValueError):
                 acct_wm = 0.0
-            stats = _inbox_stats(name, newer_than=acct_wm)
+            tie = (acct_wm, tie_raw) if tie_raw and acct_wm > 0 else None
+            stats = _inbox_stats(name, newer_than=acct_wm, tie=tie)
             with db.get_conn() as conn:
                 newest_indexed = conn.execute(
                     "SELECT MAX(indexed_at) FROM messages WHERE account=?", (name,)
@@ -599,7 +614,7 @@ def index_status(*, refresh: bool = False) -> dict:
                 "newest_indexed_at": newest_indexed,
             })
 
-    if cached_accounts is not None:
+    if cached_accounts is not None and cached_rows is not None:
         index_rows = cached_rows
     else:
         # Cheap COUNT only — db.index_stats() would SUM(LENGTH(body)) and

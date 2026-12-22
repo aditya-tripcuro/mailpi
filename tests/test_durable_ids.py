@@ -314,3 +314,69 @@ def test_index_status_uses_cheap_reads_and_survives_bad_cache(fresh_db, tmp_path
     rep = maintenance.index_status()
     assert rep.get("accounts_cached") is not True
     assert isinstance(rep["accounts"], list)
+
+
+def test_repair_takes_lock_and_builds_indexes(fresh_db, tmp_path):
+    """Regression (review round 3 — the fix existed in a commit message but
+    not in the file): repair_index must hold the index lock (contending
+    passes skip cleanly) and actually create the offline indexes."""
+    import fcntl
+
+    from mailpi import config
+
+    p = _write_eml(_root(tmp_path) / "Work" / "INBOX" / "cur", "1.r:2,S",
+                   _mk(body="repair-lock-term", msgid="<rl@x>"))
+    conn = fresh_db.connect()
+    assert search.index_message(conn, "Work", "INBOX", "1.r", p)
+    conn.execute("UPDATE messages SET arrival_ts=NULL")
+    conn.commit()
+    conn.close()
+
+    # Hold the lock from "another process" — repair must refuse, not collide.
+    lock = open(config.INDEX_LOCK_PATH, "a")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        with pytest.raises(RuntimeError, match="index lock held"):
+            search.repair_index()
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
+
+    st = search.repair_index()
+    assert st["arrival_backfilled"] == 1
+    conn = fresh_db.connect()
+    names = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'idx_messages%'"
+    ).fetchall()}
+    conn.close()
+    assert {"idx_messages_arrival_ts", "idx_messages_account_indexed"} <= names
+
+
+def test_clock_step_rescan_reindexes_watermark_mtime_file(fresh_db, tmp_path):
+    """Tie-cursor forward-only guard (review round 3): a file re-listed from
+    the 1µs band below the watermark must not regress the cursor and reopen
+    finished work."""
+    import os
+    import time as _t
+
+    root = tmp_path / "Mail"
+    cur = root / "Acct" / "INBOX" / "cur"
+    cur.mkdir(parents=True, exist_ok=True)
+    t = 1_760_000_000.0
+    p1 = _write_eml(cur, "1.a:2,S", _mk(body="fwd-tie-1", msgid="<ft1@x>"))
+    p2 = _write_eml(cur, "2.b:2,S", _mk(body="fwd-tie-2", msgid="<ft2@x>"))
+    for p in (p1, p2):
+        os.utime(p, (t, t))
+    # One capped pass inside the pair: wm=t, tie=first key.
+    r1 = search._index_folders(["Acct"], since_watermark=True, max_files=1)
+    assert r1["indexed"] == 1
+    wm = float(search.db.get_setting_global("search_scan_ts:Acct:INBOX") or 0)
+    assert abs(wm - t) < 1
+
+    # Next uncapped pass drains the rest — and a third pass does no work
+    # (the cursor moved forward, nothing reopens).
+    r2 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
+    assert r2["indexed"] == 1
+    r3 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
+    assert r3["indexed"] == 0
+    assert _t.time() < 2e9  # (guard: tests must never wait on real time)

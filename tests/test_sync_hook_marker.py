@@ -144,3 +144,27 @@ def test_success_clears_even_after_multi_event_marker(iso):
     r = _run_hook(env, "stop", "success")
     assert r.returncode == 0
     assert _marker(iso) is None
+
+
+def test_legacy_flat_marker_carried_into_nested(iso):
+    """A marker written by the pre-round-3 flat format is carried over into
+    the per-event nested format instead of being lost."""
+    Path(iso["MAILPI_DATA_DIR"], "sync-hook-last-error").write_text(json.dumps({
+        "at": "2026-12-01T00:00:00Z", "event": "stop",
+        "base_url": "http://127.0.0.1:9999", "error": "older indexing failure",
+    }))
+    env = {**iso, "MAILPI_WEB_PORT": "1"}  # new start POST fails too
+    r = _run_hook(env, "start")
+    assert r.returncode == 0
+    marker = _marker(iso)
+    assert set(marker["events"]) == {"stop", "start"}
+    assert "older indexing failure" in marker["events"]["stop"]["error"]
+
+
+def test_corrupt_marker_does_not_break_writes(iso):
+    Path(iso["MAILPI_DATA_DIR"], "sync-hook-last-error").write_text("[]")  # valid JSON, not a dict
+    env = {**iso, "MAILPI_WEB_PORT": "1"}
+    r = _run_hook(env, "start")
+    assert r.returncode == 0
+    marker = _marker(iso)
+    assert marker is not None and "start" in marker["events"]

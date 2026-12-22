@@ -171,3 +171,25 @@ def test_bare_and_unknown_colon_filters_raise():
     # Quoting makes colon-ish text a literal term again.
     match, _ = search.parse_query('"https://example.com"')
     assert "example.com" in match
+
+
+def test_prose_with_colons_stays_literal():
+    """Round-3 balance: known filters with bad values fail loud, but ordinary
+    prose containing colons ("Re: invoice", times, URLs) stays searchable."""
+    match, filters = search.parse_query("Re: invoice")
+    assert "invoice" in match
+    assert filters["account"] is None
+    match, _ = search.parse_query("meeting 14:30 tomorrow")
+    assert "14:30" in match
+    match, _ = search.parse_query('"https://example.com" refund')
+    assert "example.com" in match
+    # A window-shaped value on an unknown field is still rejected loudly.
+    with pytest.raises(search.QueryFilterError):
+        search.parse_query("received:1h")
+    with pytest.raises(search.QueryFilterError):
+        search.parse_query("created:2026-01-01")
+    # Known filters keep their strictness.
+    with pytest.raises(search.QueryFilterError):
+        search.parse_query("since:")
+    with pytest.raises(search.QueryFilterError):
+        search.parse_query("from:")

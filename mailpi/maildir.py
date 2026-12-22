@@ -126,11 +126,15 @@ def iter_folders(account: str):
             yield entry.name, entry
 
 
-def iter_messages(folder_dir: Path, subdirs=("cur", "new"), since_mtime: float = 0.0):
+def iter_messages(folder_dir: Path, subdirs=("cur", "new"), since_mtime: float = 0.0,
+                  strict_mtime: bool = False):
     """Yield ``(maildir_key, path, mtime)`` for message files in a folder.
 
     ``since_mtime`` skips files whose mtime is not newer than the watermark, so
-    incremental scans only touch freshly-delivered/moved mail."""
+    incremental scans only touch freshly-delivered/moved mail. With
+    ``strict_mtime=True`` a file whose stat() fails raises OSError instead of
+    being skipped — the watermark caller must stop the folder rather than
+    silently advance past mail it never saw."""
     for sub in subdirs:
         d = folder_dir / sub
         if not d.is_dir():
@@ -141,6 +145,8 @@ def iter_messages(folder_dir: Path, subdirs=("cur", "new"), since_mtime: float =
                     continue
                 mt = f.stat().st_mtime
             except OSError:
+                if strict_mtime:
+                    raise
                 continue
             if mt <= since_mtime:
                 continue
