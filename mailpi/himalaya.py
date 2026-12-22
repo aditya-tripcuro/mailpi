@@ -208,6 +208,17 @@ _Q_FIELD_RE = re.compile(r"^(from|to|subject|body|flag)\s*:\s*(\S.*)$", re.IGNOR
 # is untranslatable (e.g. `since:1h`).
 _COLON_TOKEN_RE = re.compile(r"^\w+:")
 _COLON_SPLIT_RE = re.compile(r"^(\w+):(.+)$")
+# Colon-form tokens that are ordinary PROSE, not grammar mistakes: reply
+# prefixes (Re:/Fwd:), clock times (14:30, anchored), URLs (https://...).
+# Shared with search.parse_query's unknown-filter gate so both grammars
+# draw the line in the same place.
+_PROSE_TOKEN_RE = re.compile(
+    r"^(?:(?:re|fwd|fw|aw|sv):.*"          # reply prefixes (Re: Fwd: ...)
+    r"|\d{1,2}:\d{2}(?::\d{2})?$"         # clock times (14:30, 09:15:40)
+    r"|[a-z][a-z0-9+.-]*://.*"             # URLs (https://...)
+    r").*",
+    re.IGNORECASE,
+)
 # Known agent filter names (superset of himalaya's own) — a `name:value`
 # token with one of these prefixes is grammar shorthand, never prose.
 _META_FIELD_NAMES = {"account", "folder", "after", "before", "since", "until"}
@@ -286,6 +297,11 @@ def translate_query(q: str | None) -> str | None | object:
         fname, fval = m2.group(1).lower(), m2.group(2)
         if (fname in _HIM_KEYWORDS or fname in _META_FIELD_NAMES
                 or is_window_value(fval)):
+            return TRANSLATE_DROP
+        if not _PROSE_TOKEN_RE.match(t):
+            # Unknown word:value that isn't prose ("foo:bar") would narrow
+            # the fallback to just the other tokens — same line as
+            # search.parse_query: drop rather than silently narrow.
             return TRANSLATE_DROP
     # Already a himalaya expression? Pass through if every token is safe.
     if all(t.lower() in _HIM_KEYWORDS or _HIM_SAFE_TOKEN_RE.match(t) for t in tokens):

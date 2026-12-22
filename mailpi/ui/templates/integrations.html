@@ -219,7 +219,7 @@ Headers: Authorization: Bearer YOUR_MAILPI_TOKEN
     <h3>Worked example: &ldquo;Find me all emails related to Jane Doe&rdquo;</h3>
     <ol class="entity-flow">
       <li>Agent calls <code>get_entity("Jane Doe")</code>. If a profile exists, it gets aliases + emails + affiliations injected.</li>
-      <li>Agent runs <code>search_messages(query="from:jane@example.com or from:jane")</code> for each known identifier (envelope listing is browse-only — it rejects queries).</li>
+      <li>Agent runs <code>search_messages(query="from:jane@example.com OR from:jane")</code> for each known identifier (envelope listing is browse-only — it rejects queries).</li>
       <li>Agent reads top messages, summarizes.</li>
       <li>While reading, the agent extracts new facts (a new phone number, a new org affiliation, a new alias) and calls <code>upsert_entity(...)</code> to merge them. The next query benefits.</li>
     </ol>

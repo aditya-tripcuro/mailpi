@@ -506,6 +506,7 @@ def _inbox_stats(account: str, *, newer_than: float = 0.0,
     INBOX-scoped by design — a full-store walk is ~10^5 files here."""
     newest = 0.0
     recent = 0
+    scan_errors: list[str] = []
     tie_mt, tie_key = tie if tie else (None, None)
     for sub in ("cur", "new"):
         d = maildir.MAILDIR_ROOT / account / "INBOX" / sub
@@ -513,7 +514,10 @@ def _inbox_stats(account: str, *, newer_than: float = 0.0,
             continue
         try:
             entries = list(os.scandir(d))
-        except OSError:
+        except OSError as exc:
+            # An unreadable INBOX must never read as "clean / zero pending":
+            # surface it so the freshness gate cannot pass blind.
+            scan_errors.append(f"{d.name}: {exc}")
             continue
         for e in entries:
             try:
@@ -530,7 +534,8 @@ def _inbox_stats(account: str, *, newer_than: float = 0.0,
                 recent += 1
             elif tie_mt is not None and mt == tie_mt                     and maildir.message_key(e.name) > tie_key:
                 recent += 1
-    return {"newest_mtime": int(newest) if newest else None, "newer_than": recent}
+    return {"newest_mtime": int(newest) if newest else None, "newer_than": recent,
+            "scan_errors": scan_errors}
 
 
 def index_status(*, refresh: bool = False) -> dict:
@@ -613,6 +618,9 @@ def index_status(*, refresh: bool = False) -> dict:
                 # re-saves bump mtimes too)
                 "inbox_unindexed_estimate": stats["newer_than"],
                 "inbox_newest_file_ts": stats["newest_mtime"],
+                # non-empty when the INBOX could not be scanned: the estimate
+                # is then UNKNOWN, never "clean"
+                "inbox_scan_errors": stats["scan_errors"],
                 "newest_indexed_at": newest_indexed,
             })
 

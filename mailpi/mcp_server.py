@@ -61,8 +61,12 @@ def _presented_token() -> str | None:
     try:
         fd = os.open(p, os.O_RDONLY | nofollow | nonblock)
     except OSError as exc:
-        if exc.errno == __import__("errno").ELOOP:
+        import errno as _errno
+
+        if exc.errno == _errno.ELOOP:
             _diag(f"agent token file {p} is a symlink — refusing")
+        elif exc.errno != _errno.ENOENT:
+            _diag(f"agent token file {p} unreadable ({exc}) — treating as absent")
         return None
     try:
         import stat as _stat

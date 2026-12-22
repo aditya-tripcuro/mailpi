@@ -120,11 +120,19 @@ def _clear_events(names: tuple[str, ...]) -> None:
     file when nothing is left. A successful stop POST resolves start/stop
     (indexing fired for this cycle) but must NOT wipe a classify-new failure
     or a newer cycle's start failure — per-event, not per-file."""
+    if not _marker_path().exists():
+        return  # nothing to resolve — no lock file churn
     lock = None
     try:
         lock = _marker_lock()
         prev = _read_marker()
         if prev is None:
+            # Corrupt/non-JSON marker: unreadable means unreportable —
+            # remove it rather than leaving index_status stuck on it.
+            try:
+                _marker_path().unlink()
+            except OSError:
+                pass
             return
         events = prev.get("events")
         if not isinstance(events, dict):
@@ -190,8 +198,11 @@ def main() -> int:
         return 2
     phase = sys.argv[1]
     if phase == "start":
-        if not _post({"event": "start"}, event="start"):
-            pass  # marker records it; the unit proceeds regardless
+        if _post({"event": "start"}, event="start"):
+            # A successful start proves the start path works again — resolve
+            # any prior start failure; a still-failing start overwrites its
+            # entry with a fresh stamp instead.
+            _clear_events(("start",))
     elif phase == "stop":
         result = sys.argv[2] if len(sys.argv) > 2 else "success"
         ok = (result == "success")
@@ -202,12 +213,15 @@ def main() -> int:
         }, event="stop")
         if delivered and ok:
             # Only a successful stop POST both fires the incremental indexer
-            # in the web app AND means the sync itself succeeded — that is
-            # the moment the start/stop failures for this cycle stop being
-            # true. A delivered-but-failed sync (ok=False) leaves the marker
-            # up: indexing did not run, and account status (mark_error) is
-            # the freshness signal agents should read for that case.
-            _clear_events(("start", "stop"))
+            # in the web app AND means the sync itself succeeded. Clearing is
+            # per-event, not per-cycle (separate hook processes share no cycle
+            # token): a successful stop resolves "stop" POST failures; a
+            # later cycle's successful START resolves "start" failures (and a
+            # still-failing start overwrites its entry with a fresh stamp).
+            # A delivered-but-failed sync (ok=False) leaves the marker up:
+            # indexing did not run, and account status (mark_error) is the
+            # freshness signal agents should read for that case.
+            _clear_events(("stop",))
         if ok:
             # Trigger classification of new envelopes. Best-effort; the
             # endpoint short-circuits if nothing to classify. Its failures are

@@ -487,3 +487,39 @@ def test_unreadable_file_stops_folder_and_retries(fresh_db, tmp_path):
     assert r2["indexed"] == 2  # files 2 and 3 recovered
     res = search.search_messages("unreadable-2")
     assert res["total"] == 1  # the recovered message is searchable
+
+
+def test_scan_stat_failure_defers_folder_without_watermark_advance(fresh_db, tmp_path, monkeypatch):
+    """iter_messages(strict_mtime=True) mid-scan OSError: the folder defers
+    (deferred counter) and the watermark never moves past unseen mail."""
+    import os
+
+    from mailpi import maildir
+
+    root = tmp_path / "Mail"
+    cur = root / "Acct" / "INBOX" / "cur"
+    cur.mkdir(parents=True, exist_ok=True)
+    for i in (1, 2, 3):
+        _write_eml(cur, f"{i}.s{i}:2,S", _mk(body=f"scanfail-{i}", msgid=f"<sf{i}@x>"))
+
+    real = maildir.iter_messages
+
+    def flaky_iter(folder_dir, subdirs=("cur", "new"), since_mtime=0.0,
+                   strict_mtime=False):
+        yielded = 0
+        for item in real(folder_dir, subdirs, since_mtime, strict_mtime):
+            yield item
+            yielded += 1
+            if yielded == 1 and strict_mtime:
+                raise OSError("stat failed mid-scan")
+
+    monkeypatch.setattr(search.maildir, "iter_messages", flaky_iter)
+    r1 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
+    assert r1["deferred"] >= 1
+    wm = float(search.db.get_setting_global("search_scan_ts:Acct:INBOX") or 0)
+    assert wm == 0.0  # watermark never advanced past unseen mail
+
+    monkeypatch.setattr(search.maildir, "iter_messages", real)
+    r2 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
+    assert r2["indexed"] == 3
+    assert search.search_messages("scanfail-3")["total"] == 1

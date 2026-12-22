@@ -183,7 +183,7 @@ def main() -> int:
                    + "; ".join(parts))
     except FileNotFoundError:
         _check("sync_hook_delivery", OK)
-    except (ValueError, AttributeError, TypeError):
+    except (ValueError, AttributeError, TypeError, OSError):
         _check("sync_hook_delivery", WARN, "unreadable sync-hook-last-error marker present")
 
     bootstrap = config.DATA_DIR / "bootstrap-token"

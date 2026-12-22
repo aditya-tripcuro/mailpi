@@ -217,11 +217,16 @@ def _convert_legacy_key(conn, account, disk_folder, maildir_key, new_key) -> tup
 # ---------------------------------------------------------------------------
 
 # `msg_key` is still globally UNIQUE until downtime window 1 (eng-review T5)
-# rebuilds it as UNIQUE(account, msg_key). Until then the same message in a
-# second account must NOT take over the row: the WHERE clause keeps `account`
-# fixed (T3 — previously every index pass flipped the row to whichever account
-# was scanned last). The second account's copy is still recorded in
-# message_ids/message_locations, and window 1 materializes its own row.
+# rebuilds it as UNIQUE(account, msg_key) — a full-table rebuild that needs
+# its own maintenance window on the live 1.3 GB DB (see plan T5). Until then
+# the same message in a second account must NOT take over the row: the WHERE
+# clause keeps `account` fixed (T3 — previously every index pass flipped the
+# row to whichever account was scanned last). The second account's copy is
+# still recorded in message_ids/message_locations, and window 1 materializes
+# its own row. AGENT CONTRACT until T5 ships: FTS search is per-account
+# deduped GLOBALLY, so the same Message-ID arriving in two accounts surfaces
+# in one account's search only — cross-account triage must not conclude "no
+# copy in account B" from a missing hit; message_locations holds the truth.
 _UPSERT_SQL = """
 INSERT INTO messages(msg_key, rfc822_id, account, folder, disk_folder, maildir_key,
   path, from_text, to_text, subject, body, date_iso, date_ts, size_bytes, indexed_at,
@@ -297,12 +302,12 @@ def index_message(conn, account: str, disk_folder: str, maildir_key: str, path: 
         }
         conn.execute(_UPSERT_SQL, params)
         return True
-    except sqlite3.OperationalError:
-        # Any DB write error — transient lock contention OR a constraint
-        # failure — must reach the caller: the folder stops and retries, so
-        # the watermark never advances past a message that did not land in
-        # the index (a permanent-looking error retried per pass is cheaper
-        # than mail silently missing from search forever).
+    except (sqlite3.OperationalError, sqlite3.IntegrityError):
+        # Any DB write error — transient lock contention, constraint
+        # failure, whatever — must reach the caller: the folder stops and
+        # retries, so the watermark never advances past a message that did
+        # not land in the index (a permanent-looking error retried per pass
+        # is cheaper than mail silently missing from search forever).
         raise
     except Exception as exc:  # noqa: BLE001
         log.warning("index_message failed for %s: %s", path, exc)
@@ -440,18 +445,28 @@ def _index_folders(
                         return (entries[i - 1][0], entries[i - 1][2]) if i > 0 else None
 
                     try:
+                        # SAVEPOINT: index_message writes identity/location
+                        # BEFORE the messages row, so a mid-write failure
+                        # must not leave partial writes committed for an
+                        # entry whose resume point is before it. Rollback to
+                        # the savepoint undoes exactly this entry; the
+                        # enclosing batch transaction is untouched.
+                        conn.execute("SAVEPOINT per_msg")
                         ok = index_message(conn, account, disk_folder, maildir_key, path, mtime=mtime)
-                    except sqlite3.OperationalError as exc:
+                        conn.execute("RELEASE per_msg")
+                    except (sqlite3.OperationalError, OSError) as exc:
                         # DB busy (e.g. a post-sync burst of other writers).
                         # Keep what's committed, stop this folder, and leave
                         # the rest above the watermark for the next run.
                         log.warning(
-                            "index: %s/%s busy at %s, deferring %d file(s): %s",
+                            "index: %s/%s failed at %s, deferring %d file(s): %s",
                             account, disk_folder, path.name, len(entries) - i, exc,
                         )
                         last_processed = _resume_before_i()
                         deferred += 1
                         try:
+                            conn.execute("ROLLBACK TO per_msg")
+                            conn.execute("RELEASE per_msg")
                             conn.execute("COMMIT")
                         except sqlite3.OperationalError:
                             try:
@@ -462,30 +477,6 @@ def _index_folders(
                             # Rollback: only batches committed BEFORE the open
                             # one survived — walk the resume point back to the
                             # last committed boundary.
-                            last_processed = (
-                                (entries[batch_start - 1][0], entries[batch_start - 1][2])
-                                if batch_start > 0 else None
-                            )
-                        pending = 0
-                        break
-                    except OSError as exc:
-                        # Unreadable file (vanished mid-scan, EIO, perms):
-                        # retrying on a later pass is the only safe move, so
-                        # stop WITHOUT advancing the resume point past it.
-                        log.warning(
-                            "index: %s/%s unreadable %s, deferring %d file(s): %s",
-                            account, disk_folder, path.name, len(entries) - i, exc,
-                        )
-                        last_processed = _resume_before_i()
-                        deferred += 1
-                        try:
-                            conn.execute("COMMIT")
-                        except sqlite3.OperationalError:
-                            try:
-                                conn.execute("ROLLBACK")
-                            except Exception:
-                                pass
-                            indexed -= pending
                             last_processed = (
                                 (entries[batch_start - 1][0], entries[batch_start - 1][2])
                                 if batch_start > 0 else None
@@ -926,16 +917,8 @@ _META_FIELDS = {"account", "folder", "after", "before", "since", "until"}
 # distinct alternative so it can be rejected loudly instead of slipping
 # through as literal text.
 _TOKEN_RE = re.compile(r'(\w+):"([^"]*)"|(\w+):(?=\s|$)|(\w+):(\S+)|"([^"]*)"|(\S+)')
-# Colon-form tokens that are ordinary PROSE, not grammar mistakes: reply
-# prefixes (Re:/Fwd:/Aw:), clock times (14:30), URLs (https://…). Everything
-# else `word:value` on an unknown field is rejected loudly.
-_PROSE_TOKEN_RE = re.compile(
-    r"^(?:(?:re|fwd|fw|aw|sv):.*"          # reply prefixes (Re: Fwd: ...)
-    r"|\d{1,2}:\d{2}(?::\d{2})?"          # clock times (14:30, 09:15:40)
-    r"|[a-z][a-z0-9+.-]*://.*"             # URLs (https://...)
-    r").*$",
-    re.IGNORECASE,
-)
+# Colon-form tokens that are ordinary prose live in himalaya._PROSE_TOKEN_RE
+# (shared — both grammars must draw the prose/grammar line identically).
 
 
 class QueryFilterError(ValueError):
@@ -1081,7 +1064,7 @@ def parse_query(raw: str, *, now: int | None = None) -> tuple[str, dict]:
                     f"unsupported time filter {field + ':' + value!r} — use "
                     "since:/after:/before:/until: (e.g. since:1h)"
                 )
-            if not is_quoted and not _PROSE_TOKEN_RE.match(f"{field}:{value}"):
+            if not is_quoted and not himalaya._PROSE_TOKEN_RE.match(f"{field}:{value}"):
                 # A QUOTED value ("note:\"hello world\"") is an explicit
                 # literal request — always searched as written.
                 raise QueryFilterError(
@@ -1154,7 +1137,11 @@ def search_messages(
     window was honored instead of assuming. When only a lower bound is given,
     an implicit upper bound of ``now + 300`` is applied (small slack for
     sender clock skew), completing the double-bounded window that keeps
-    far-future poison rows out of results."""
+    far-future poison rows out of results.
+
+    Known limitation (T5, see _UPSERT_SQL): dedup is global, so the same
+    Message-ID delivered into TWO accounts is searchable in only one of them
+    until the per-account uniqueness rebuild lands."""
     if now is None:
         now = int(time.time())
     now = int(now)

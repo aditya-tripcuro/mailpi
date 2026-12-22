@@ -150,7 +150,9 @@ def test_success_clears_stop_events_but_keeps_classify(iso):
     assert r.returncode == 0
     marker = _marker(iso)
     assert marker is not None
-    assert set(marker["events"]) == {"classify-new"}
+    # stop success resolves only "stop": the pre-existing start failure (a
+    # newer cycle's) and the classify-new failure both survive it.
+    assert set(marker["events"]) == {"start", "classify-new"}
 
 
 def test_failed_sync_leaves_no_marker_when_none_existed(iso):
@@ -198,3 +200,13 @@ def test_failed_sync_keeps_prior_failure_marker(iso):
     assert r.returncode == 0
     marker = _marker(iso)
     assert marker is not None, "failed sync must leave the failure marker up"
+
+
+def test_corrupt_marker_unlinked_by_successful_stop(iso):
+    """A corrupt (non-JSON) marker would keep index_status/doctor stuck in
+    error forever — a successful stop removes it."""
+    Path(iso["MAILPI_DATA_DIR"], "sync-hook-last-error").write_text("{not valid json")
+    env = {**iso, "MAILPI_WEB_PORT": str(_serve([204, 204]))}
+    r = _run_hook(env, "stop", "success")
+    assert r.returncode == 0
+    assert _marker(iso) is None

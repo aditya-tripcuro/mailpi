@@ -479,3 +479,29 @@ def test_backfill_refuses_when_index_lock_held(fresh_db, tmp_path, monkeypatch):
         fcntl.flock(lock, fcntl.LOCK_UN)
         lock.close()
     search.backfill()  # unheld: proceeds
+
+
+def test_cross_account_same_message_id_search_visibility(fresh_db, tmp_path):
+    """KNOWN LIMITATION (T5, documented at search._UPSERT_SQL): msg_key is
+    globally UNIQUE until the window-1 rebuild, so the same Message-ID in a
+    second account is recorded in message_ids/message_locations but has NO
+    searchable row in that account — an account: search for it returns 0.
+    This test pins the limitation so the T5 work flips it deliberately."""
+    m = _mk(body="cross-acct-visibility", msgid="<same@x>")
+    pa = _write_eml(_root(tmp_path) / "Work" / "INBOX" / "cur", "1.a:2,S", m)
+    pb = _write_eml(_root(tmp_path) / "Acme" / "INBOX" / "cur", "2.b:2,S", m)
+    conn = fresh_db.connect()
+    assert search.index_message(conn, "Work", "INBOX", "1.a", pa)
+    assert search.index_message(conn, "Acme", "INBOX", "2.b", pb)
+    ids = {r["account"] for r in conn.execute(
+        "SELECT account FROM message_ids WHERE msg_key='same@x'").fetchall()}
+    locs = {r["account"] for r in conn.execute(
+        "SELECT DISTINCT account FROM message_locations WHERE"
+        " maildir_key IN ('1.a','2.b')").fetchall()}
+    conn.close()
+    assert ids == {"Work", "Acme"}       # both identities exist
+    assert locs == {"Work", "Acme"}      # both copies recorded
+    # ...but only one searchable row until T5:
+    assert search.search_messages("cross-acct-visibility")["total"] == 1
+    assert search.search_messages("cross-acct-visibility account:Work")["total"] == 1
+    assert search.search_messages("cross-acct-visibility account:Acme")["total"] == 0
