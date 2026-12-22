@@ -170,7 +170,9 @@ Principal endpoints (bearer auth; read scope unless noted):
 | `GET /api/health` | version/uptime (no auth needed); + storage/sync detail with session |
 | `GET /api/envelopes` | folder listing (`page`,`size`,`q`,`threaded`) |
 | `GET /api/search` | FTS across accounts (`q`,`account:`,`folder:`,`after:`,`before:`,`limit`,`offset`) |
-| `GET /api/messages/{id}` | full message (sanitized HTML available via the UI) |
+| `GET /api/messages/{id}` | full message by folder id (`account`+`folder` query params) |
+| `GET /api/messages/by-mid/{mid}` | full message by durable id (`mid` on every search hit) |
+| `GET /api/index-status` | search-index freshness: watermark lag, last index run, sync-hook errors |
 | `POST /api/messages` | send (`account`,`to`,`subject`,`body`) |
 | `POST /api/drafts` + `/send` | server-side drafts + attachments |
 | `POST /api/messages/bulk/{trash,flag,move,archive,spam}` | bulk actions |
@@ -195,18 +197,49 @@ before:YYYY-MM-DD     strictly before date (alias: until:)
 "quoted phrase"       phrase match         trailing * = prefix match
 ```
 
+Date/window values also accept relative spans — `30m` `2h` `1d` `7d`
+(`since:1h` = the last hour). Windows compare **arrival time** (mbsync
+delivery mtime) first, falling back to the RFC `Date:` header for rows
+indexed before `arrival_ts` existed; every response carries
+`filters_applied` with the effective epoch bounds actually used, so callers
+can verify the window instead of assuming it. Invalid filter values return
+`422 unsupported_query` — they are never silently dropped. Search hits carry
+`mid` (durable id → `/api/messages/by-mid/{mid}`) and `uid` (for
+flag/move). Check `/api/index-status` before trusting a windowed search: an
+unindexed message is invisible to every search path.
+
 ## MCP server (Claude Code, Codex, Cursor, …)
 
 ```bash
-claude mcp add mailpi -- /path/to/mailpi/.venv/bin/python -m mailpi.mcp_server
+bin/mailpi-token mint claude-code-read read     # plaintext shown once
+claude mcp add -e MAILPI_MCP_TOKEN=<token> mailpi -- /path/to/mailpi/.venv/bin/python -m mailpi.mcp_server
 # over SSH from another machine:
-claude mcp add mailpi -- ssh <pi> /path/to/mailpi/.venv/bin/python -m mailpi.mcp_server
+claude mcp add -e MAILPI_MCP_TOKEN=<token> mailpi -- ssh <pi> /path/to/mailpi/.venv/bin/python -m mailpi.mcp_server
 ```
 
-Tools: `list_accounts`, `list_envelopes`, `search_messages`, `read_message`,
-`send_message`, `save_draft`, `flag_message`, `move_message`, the entity
-suite (`get/search/upsert/link/delete_entity`, `get_entities_in_message`),
-plus `health` and `storage_report`.
+Every tool call requires a bearer token validated against the same
+`api_tokens` table as `/api/*` — `read` scope covers triage/search, `write`
+is needed for send/draft/flag/move/entity edits (a `write` token also grants
+reads). Same-host clients can skip the env var by writing the token
+plaintext to `~/.config/mailpi/agent.token` (chmod 600). Revocation and
+expiry take effect immediately, and every call lands in `api_audit`
+(`method="MCP"`, one row per tool call). Full walkthrough for remote
+clients: `connect-mcp-prompt.md`.
+
+Agent search workflow (all surfaces):
+
+1. `index_status` — freshness gate (unindexed mail is invisible to search).
+2. `search_messages(query="since:1h")` — verify `filters_applied`, use
+   `mid`/`uid` from hits.
+3. `read_message_by_mid(mid)` — rebuild-proof, survives folder moves.
+4. `flag_message`/`move_message` with the hit's `uid` + `account` + `folder`.
+`list_envelopes` is folder browsing only — it rejects queries.
+
+Tools: `list_accounts`, `list_envelopes`, `search_messages`,
+`read_message`, `read_message_by_mid`, `send_message`, `save_draft`,
+`flag_message`, `move_message`, the entity suite
+(`get/search/upsert/link/delete_entity`, `get_entities_in_message`), plus
+`health`, `storage_report`, and `index_status`.
 
 ## Security model
 

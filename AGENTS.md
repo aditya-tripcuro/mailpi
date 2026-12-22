@@ -71,8 +71,17 @@ if you need isolation beyond the fixture.
 - The live service is single-process uvicorn; in-process rate limiting and
   caches assume that.
 - Gmail read path is Maildir-backed (`mailpi/indexmail.py`); the `himalaya`
-  CLI path is the fallback. Envelope ids differ between the two — see the
-  `search_messages` MCP tool docstring.
+  CLI path is the fallback. Envelope ids (IMAP UIDs) are folder-scoped and
+  can change on folder moves — search hits carry a durable `mid` instead:
+  reopen with `search.read_by_mid` / `GET /api/messages/by-mid/{mid}` /
+  MCP `read_message_by_mid`. Every MCP tool call also requires a bearer
+  token (`MAILPI_MCP_TOKEN` env or `~/.config/mailpi/agent.token`, 0600)
+  validated against `api_tokens` — mint via `bin/mailpi-token`.
+- Window filters (`since:`/`after:`/`before:`) compare `messages.arrival_ts`
+  (mbsync delivery mtime) first, falling back to `date_ts`; invalid filter
+  values raise, never silently drop. Keep the `arrival_ts` index built
+  OFFLINE (`bin/mailpi-index --repair`) — never in `db.migrate()` (60s
+  deploy health timeout).
 - FTS5 is external-content: deleting `messages` rows auto-cleans the index
   via triggers; never edit `messages_fts` directly.
 - `PRAGMA integrity_check` and `VACUUM` take minutes on the live 1.3 GB DB
