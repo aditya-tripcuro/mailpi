@@ -205,7 +205,10 @@ def validate_secret(token: str, scope: str = "read") -> dict:
             raise TokenRejected("invalid token", "invalid")
         expires_at = row["expires_at"]
         if expires_at is not None and expires_at <= _now_iso():
-            conn.execute("DELETE FROM api_tokens WHERE token_hash=?", (digest,))
+            try:
+                conn.execute("DELETE FROM api_tokens WHERE token_hash=?", (digest,))
+            except sqlite3.OperationalError:
+                pass  # purge is opportunistic; the 401 stands regardless
             raise TokenRejected("token expired", "expired")
         if scope == "write" and row["scope"] != "write":
             raise TokenRejected(

@@ -683,11 +683,13 @@ def index_status(*, refresh: bool = False) -> dict:
                 rows_without_mid = int(conn.execute(
                     "SELECT COUNT(*) FROM messages WHERE mid IS NULL"
                 ).fetchone()[0])
-            # refresh the entry so the gap doesn't recur on every poll
+            # refresh the entry so the gap doesn't recur on every poll —
+            # keep cached_at (NOT now) so stale accounts aren't granted a
+            # fresh TTL
             try:
                 with db.get_conn() as conn:
                     db.set_setting(conn, INDEX_STATUS_CACHE_KEY, _json.dumps({
-                        "computed_at": now, "accounts": per_account,
+                        "computed_at": cached_at, "accounts": per_account,
                         "rows": index_rows, "rows_without_mid": rows_without_mid,
                     }))
             except Exception:  # noqa: BLE001

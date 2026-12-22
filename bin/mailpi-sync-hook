@@ -19,6 +19,7 @@ Usage:
 The second arg for `stop` is systemd's $SERVICE_RESULT ("success", "exit-code",
 "signal", etc). Anything other than "success" is treated as error.
 """
+import calendar
 import json
 import os
 import sys
@@ -104,7 +105,11 @@ def _write_marker(event: str, error: str) -> None:
         tmp.write_text(payload)
         os.replace(tmp, p)
     except Exception:  # noqa: BLE001 — visibility is best-effort
-        pass
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
     finally:
         if lock is not None:
             try:
@@ -159,11 +164,14 @@ def _clear_events(names: tuple[str, ...], before: float | None = None) -> None:
                 # parses them as UTC; time.mktime would misread them as
                 # local time (under Asia/Kolkata a newer failure would look
                 # 5.5h older and get wrongly cleared).
-                stamped = __import__("calendar").timegm(time.strptime(
+                stamped = calendar.timegm(time.strptime(
                     str(entry.get("at", "")), "%Y-%m-%dT%H:%M:%SZ"))
             except (ValueError, TypeError):
                 return True  # unparseable stamp: this invocation owns it
-            return stamped < before
+            # int(): stamps have whole-second precision — comparing against
+            # a fractional invocation start would let a same-second NEWER
+            # failure satisfy "<" and be wrongly cleared (codex r14).
+            return stamped < int(before)
 
         remaining = {k: v for k, v in events.items() if not _resolved(k)}
         if remaining:

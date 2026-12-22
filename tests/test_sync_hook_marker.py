@@ -269,3 +269,44 @@ def test_non_utc_tz_newer_failure_survives_scoped_clear(iso, monkeypatch):
     marker = _marker(iso)
     assert marker is not None, "UTC stamp must not be misread under non-UTC TZ"
     assert "newer stop failure" in marker["events"]["stop"]["error"]
+
+
+def test_same_second_newer_failure_survives_scoped_clear(tmp_path, monkeypatch):
+    """codex round 14 (live-reproduced): stamps have whole-second precision;
+    a failure written 0.8s AFTER invocation start in the SAME second satisfied
+    `stamped < before` (float) and was wrongly cleared. The floor comparison
+    (`stamped < int(before)`) keeps same-second entries. Deterministic: freeze
+    the module clock at T0.9 while the stamp is at second T0."""
+    import importlib.util
+    import time as _t
+    from importlib.machinery import SourceFileLoader
+
+    loader = SourceFileLoader("msh", str(HOOK))
+    spec = importlib.util.spec_from_loader("msh", loader)
+    msh = importlib.util.module_from_spec(spec)
+    loader.exec_module(msh)
+
+    T0 = 1_800_000_000  # whole second
+    stamp = _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime(T0))
+    marker_path = tmp_path / "data" / "sync-hook-last-error"
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    marker_path.write_text(json.dumps({
+        "at": stamp, "events": {
+            "stop": {"at": stamp, "error": "same-second newer failure",
+                     "base_url": "u"},
+        }}))
+    monkeypatch.setattr(msh, "_marker_path", lambda: marker_path)
+    monkeypatch.setattr(msh.time, "time", lambda: T0 + 0.8)  # same second, later
+
+    msh._clear_events(("stop",), before=T0 + 0.8)
+    assert marker_path.exists(), "same-second newer failure must survive"
+
+    # A failure stamped BEFORE the invocation (a genuinely older one) still
+    # resolves.
+    older = _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime(T0 - 10))
+    marker_path.write_text(json.dumps({
+        "at": older, "events": {
+            "stop": {"at": older, "error": "older failure", "base_url": "u"},
+        }}))
+    msh._clear_events(("stop",), before=T0 + 0.8)
+    assert not marker_path.exists()

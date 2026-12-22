@@ -269,6 +269,13 @@ def translate_query(q: str | None) -> str | None | object:
         return None
     m = _Q_DATE_RE.match(s)
     if m:
+        import datetime as _dt
+
+        y, mo, dd = (int(x) for x in m.group(2).split("-"))
+        try:
+            _dt.date(y, mo, dd)
+        except ValueError:
+            return TRANSLATE_DROP  # calendar-invalid → 422, not a live-IMAP 502
         return f"{m.group(1).lower()} {m.group(2)}"
     m = _Q_FIELD_RE.match(s)
     if m:

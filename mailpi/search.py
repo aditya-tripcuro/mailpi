@@ -354,6 +354,7 @@ def _index_folders(
     indexed = 0
     folders = 0
     deferred = 0  # folder-level deferrals (unreadable/busy) this run
+    excluded = 0  # malformed/oversized messages permanently skipped
     stop = False
     for account in account_names:
         if stop:
@@ -510,17 +511,20 @@ def _index_folders(
                                 )
                             pending = 0
                             break
+                        if not ok:
+                            # Malformed/oversized message: permanent — logged
+                            # inside index_message, the folder continues. The
+                            # savepoint already released with the identity/
+                            # location partials; the message is COUNTED as
+                            # excluded and reported via index_status so its
+                            # absence from search is never silent.
+                            excluded += 1
                         if ok:
                             indexed += 1
                             pending += 1
                             last_processed = (maildir_key, mtime)
                             if progress is not None:
                                 progress(indexed, path)
-                        # ok is False for a malformed/oversized message: permanent —
-                        # logged inside index_message, the folder continues. The
-                        # resume point deliberately does not advance to it, but a
-                        # later successful file may: malformed mail never enters
-                        # the index either way.
                         if pending >= batch:
                             conn.execute("COMMIT")
                             # Truncate the WAL every batch during a FULL BACKFILL so
@@ -583,7 +587,7 @@ def _index_folders(
             if stop:
                 break
     return {"indexed": indexed, "folders": folders, "skipped": False,
-            "deferred": deferred}
+            "deferred": deferred, "excluded": excluded}
 
 
 INDEX_RUN_KEY = "index_last_run"  # settings key: JSON record of the latest incremental pass
@@ -669,6 +673,10 @@ def run_index_pass(*, record: bool = True) -> dict:
             raise
         if record:
             error = None
+            if result.get("excluded"):
+                result["reason"] = (
+                    f"{result['excluded']} malformed message(s) permanently "
+                    "excluded from the index")
             if result.get("deferred"):
                 error = (f"{result['deferred']} folder(s) deferred — unreadable or"
                          " busy mail was NOT indexed; some recent mail may be"

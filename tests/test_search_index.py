@@ -579,3 +579,33 @@ def test_write_error_defers_folder(fresh_db, tmp_path, monkeypatch):
     r2 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
     assert r2["indexed"] == 2
     assert search.search_messages("writeerr-2")["total"] == 1
+
+
+def test_excluded_messages_reported_not_silent(fresh_db, tmp_path, monkeypatch):
+    """codex round 14: a permanently-skipped (non-DB/non-OS error) message is
+    counted as excluded and surfaced via the run record — its absence from
+    search is never silent."""
+    import json as _json
+
+    from mailpi import maildir as maildir_mod
+
+    cur = tmp_path / "Mail" / "Acct" / "INBOX" / "cur"
+    cur.mkdir(parents=True, exist_ok=True)
+    for i in (1, 2):
+        p = _write_eml(cur, f"{i}.x{i}:2,S", _mk(body=f"excl-{i}", msgid=f"<ex{i}@x>"))
+
+    def flaky(*a, **kw):
+        # index_message's own generic handler turns non-DB/non-OS errors
+        # (e.g. a body-extraction bug) into "skip this message" — simulate
+        # the resulting False, not a propagating exception.
+        return False
+
+    monkeypatch.setattr(search, "index_message", flaky)
+    r1 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
+    assert r1["excluded"] >= 1  # counted, not silent
+
+    monkeypatch.setattr("mailpi.accounts.list_real_account_names", lambda: ["Acct"])
+    search.run_index_pass()
+    with fresh_db.get_conn() as conn:
+        rec = _json.loads(fresh_db.get_setting(conn, search.INDEX_RUN_KEY))
+    assert rec["reason"] and "excluded" in rec["reason"]
