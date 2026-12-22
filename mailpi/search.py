@@ -358,214 +358,228 @@ def _index_folders(
     for account in account_names:
         if stop:
             break
+        # One scan unit per SUBDIRECTORY: cur/ and new/ have independent
+        # write patterns, so each carries its own watermark and clock-step
+        # guard. A shared watermark would let a fresh mtime in one dir hide
+        # a backward clock step that stranded mail in the other.
         for disk_folder, folder_dir in maildir.iter_folders(account):
             folders += 1
-            wm_key = _watermark_key(account, disk_folder)
-            tie_wm_key = wm_key + ":tie"
-            stored_wm = 0.0
-            stored_tie = None
-            if since_watermark:
-                try:
-                    stored_wm = float(db.get_setting_global(wm_key) or 0.0)
-                except (TypeError, ValueError):
-                    stored_wm = 0.0
-                stored_tie = db.get_setting_global(tie_wm_key) or None
-            # Clock-step guard: Maildir deliveries create/rename files inside
-            # cur/ and new/ — the PARENT folder dir's mtime never moves — so
-            # compare the newest SUBDIR mtime against the watermark. If both
-            # subdirs sit below it, the wall clock jumped backwards after the
-            # last pass (RTC-less Pi + NTP step) and mail written during the
-            # step has mtimes the watermark filter would strand forever,
-            # silently breaking arrival windows. Rescan this folder from zero
-            # (upserts are idempotent, this is rare).
-            since = 0.0
-            if since_watermark and stored_wm > 0:
-                try:
-                    newest_sub = max(
-                        (folder_dir / sub).stat().st_mtime
-                        for sub in ("cur", "new")
-                        if (folder_dir / sub).is_dir()
-                    )
-                except (OSError, ValueError):
-                    newest_sub = None
-                if newest_sub is not None and newest_sub < stored_wm - 1.0:
-                    log.warning(
-                        "index: %s/%s clock stepped backward (cur/new mtimes below"
-                        " watermark) — full folder rescan", account, disk_folder,
-                    )
-                    # A rescan revisits everything from zero: the stale tie
-                    # cursor (keys already processed at the OLD watermark)
-                    # must not suppress files at/inside the old group.
-                    stored_tie = None
-                else:
-                    # -1µs band so files at EXACTLY the watermark mtime (a
-                    # same-mtime tie group cut by a previous capped run) are
-                    # re-listed; the tie cursor below skips the already-done ones.
-                    since = max(0.0, stored_wm - 1e-6)
-            try:
-                entries = list(maildir.iter_messages(
-                    folder_dir, since_mtime=since,
-                    strict_mtime=since_watermark,
-                ))
-            except OSError as exc:
-                # A file stat() failed mid-listing (vanished/EIO): this folder
-                # must not advance its watermark past mail it never saw.
-                # Defer the whole folder; the rest of the run continues.
-                log.warning(
-                    "index: %s/%s unreadable during scan, deferring folder: %s",
-                    account, disk_folder, exc,
-                )
-                deferred += 1
-                continue
-            if since_watermark:
-                # Process oldest-first so a capped (max_files) run can advance
-                # the watermark to exactly what it processed. Streaming in raw
-                # iterdir() order and advancing to the max mtime *seen* used to
-                # skip every unprocessed older-mtime file forever whenever the
-                # cap stopped the scan mid-folder (a big sync batch): observed
-                # as tens of thousands of mails missing from the index. The
-                # key tiebreak makes same-mtime groups deterministic, so the
-                # tie cursor can resume inside one across passes.
-                entries.sort(key=lambda e: (e[2], e[0]))
-            last_processed = None  # (maildir_key, mtime) of the last successful entry
-            pending = 0
-            batch_start = 0  # first entry of the current (uncommitted) batch
-            conn = db.connect()
-            try:
-                conn.execute("BEGIN")
-                for i, (maildir_key, path, mtime) in enumerate(entries):
-                    if since_watermark and stored_tie and mtime == stored_wm \
-                            and maildir_key <= stored_tie:
-                        # Candidate for "already processed in a previous
-                        # capped pass that stopped inside this same-mtime
-                        # group". VERIFY, don't trust: a file delivered LATER
-                        # with the same mtime and a sorting-before key would
-                        # otherwise be skipped forever. The message_locations
-                        # PK lookup is instant and only exists for mail this
-                        # indexer has actually seen.
-                        seen = conn.execute(
-                            "SELECT 1 FROM message_locations WHERE account=?"
-                            " AND disk_folder=? AND maildir_key=?",
-                            (account, disk_folder, maildir_key),
-                        ).fetchone()
-                        if seen:
-                            continue
-
-                    def _resume_before_i():
-                        """The entry at i was NOT processed: roll the resume
-                        point back to the last committed boundary."""
-                        return (entries[i - 1][0], entries[i - 1][2]) if i > 0 else None
-
+            for sub in ("cur", "new"):
+                scan_dir = folder_dir / sub
+                wm_key = _watermark_key(account, disk_folder) + ":" + sub
+                tie_wm_key = wm_key + ":tie"
+                stored_wm = 0.0
+                stored_tie = None
+                if since_watermark:
                     try:
-                        # SAVEPOINT: index_message writes identity/location
-                        # BEFORE the messages row, so a mid-write failure
-                        # must not leave partial writes committed for an
-                        # entry whose resume point is before it. Rollback to
-                        # the savepoint undoes exactly this entry; the
-                        # enclosing batch transaction is untouched.
-                        conn.execute("SAVEPOINT per_msg")
-                        ok = index_message(conn, account, disk_folder, maildir_key, path, mtime=mtime)
-                        conn.execute("RELEASE per_msg")
-                    except (sqlite3.Error, OSError) as exc:
-                        # DB busy, a constraint violation, or an unreadable
-                        # file: keep what's committed, stop this folder, and
-                        # leave the rest above the watermark for the next
-                        # run (a permanent-looking error retried per pass is
-                        # cheaper than mail silently missing forever).
-                        log.warning(
-                            "index: %s/%s failed at %s, deferring %d file(s): %s",
-                            account, disk_folder, path.name, len(entries) - i, exc,
-                        )
-                        deferred += 1
+                        stored_wm = float(db.get_setting_global(wm_key) or 0.0)
+                    except (TypeError, ValueError):
+                        stored_wm = 0.0
+                    stored_tie = db.get_setting_global(tie_wm_key) or None
+                    if stored_wm == 0.0:
+                        # First run since the per-subdir split: seed from the
+                        # legacy combined watermark so no mail is re-walked.
                         try:
-                            conn.execute("ROLLBACK TO per_msg")
-                            conn.execute("RELEASE per_msg")
-                            conn.execute("COMMIT")
-                        except sqlite3.Error:
-                            try:
-                                conn.execute("ROLLBACK")
-                            except Exception:
-                                pass
-                            indexed -= pending
-                            # Rollback: only batches committed BEFORE the open
-                            # one survived — walk the resume point back to the
-                            # last committed boundary.
-                            last_processed = (
-                                (entries[batch_start - 1][0], entries[batch_start - 1][2])
-                                if batch_start > 0 else None
-                            )
-                        pending = 0
-                        break
-                    if ok:
-                        indexed += 1
-                        pending += 1
-                        last_processed = (maildir_key, mtime)
-                        if progress is not None:
-                            progress(indexed, path)
-                    # ok is False for a malformed/oversized message: permanent —
-                    # logged inside index_message, the folder continues. The
-                    # resume point deliberately does not advance to it, but a
-                    # later successful file may: malformed mail never enters
-                    # the index either way.
-                    if pending >= batch:
-                        conn.execute("COMMIT")
-                        # Truncate the WAL every batch during a FULL BACKFILL so
-                        # it can't balloon inside one huge folder ([Gmail]/All
-                        # Mail) — an unbounded -wal was OOM-killing the backfill.
-                        # We deliberately DON'T do this in the incremental
-                        # (since_watermark) path: TRUNCATE needs an exclusive
-                        # lock and was starving the post-sync hook's own writes
-                        # ("database is locked" 500s). Incremental runs touch few
-                        # files, so SQLite's non-blocking PASSIVE auto-checkpoint
-                        # is plenty.
-                        if not since_watermark:
-                            try:
-                                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                            except Exception:
-                                pass
-                        conn.execute("BEGIN")
-                        pending = 0
-                        batch_start = i + 1
-                    if max_files is not None and indexed >= max_files:
-                        stop = True
-                        break
-                if conn.in_transaction:
-                    conn.execute("COMMIT")
-                if not since_watermark:
+                            legacy = float(db.get_setting_global(
+                                _watermark_key(account, disk_folder)) or 0.0)
+                        except (TypeError, ValueError):
+                            legacy = 0.0
+                        if legacy > 0:
+                            stored_wm = legacy
+                # Clock-step guard: compare THIS subdir's own mtime against
+                # its own watermark. If it sits below the watermark, the wall
+                # clock jumped backwards after the last pass (RTC-less Pi +
+                # NTP step) and mail written during the step has mtimes the
+                # watermark filter would strand forever, silently breaking
+                # arrival windows. Rescan this subdir from zero (upserts are
+                # idempotent, this is rare).
+                since = 0.0
+                if since_watermark and stored_wm > 0:
                     try:
-                        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                        newest_sub = scan_dir.stat().st_mtime
+                    except OSError:
+                        newest_sub = None
+                    if newest_sub is not None and newest_sub < stored_wm - 1.0:
+                        log.warning(
+                            "index: %s/%s/%s clock stepped backward (dir mtime"
+                            " below watermark) — full subdir rescan",
+                            account, disk_folder, sub,
+                        )
+                        # A rescan revisits everything from zero: the stale
+                        # tie cursor (keys already processed at the OLD
+                        # watermark) must not suppress files at/inside the
+                        # old group.
+                        stored_tie = None
+                    else:
+                        # -1µs band so files at EXACTLY the watermark mtime
+                        # (a same-mtime tie group cut by a previous capped
+                        # run) are re-listed; the tie cursor below skips the
+                        # already-done ones.
+                        since = max(0.0, stored_wm - 1e-6)
+                try:
+                    entries = list(maildir.iter_dir_messages(
+                        scan_dir, since_mtime=since,
+                        strict_mtime=since_watermark,
+                    ))
+                except OSError as exc:
+                    # A file stat() failed mid-listing (vanished/EIO): this
+                    # unit must not advance its watermark past mail it never
+                    # saw. Defer it; the rest of the run continues.
+                    log.warning(
+                        "index: %s/%s/%s unreadable during scan, deferring: %s",
+                        account, disk_folder, sub, exc,
+                    )
+                    deferred += 1
+                    continue
+                if since_watermark:
+                    # Process oldest-first so a capped (max_files) run can advance
+                    # the watermark to exactly what it processed. Streaming in raw
+                    # iterdir() order and advancing to the max mtime *seen* used to
+                    # skip every unprocessed older-mtime file forever whenever the
+                    # cap stopped the scan mid-folder (a big sync batch): observed
+                    # as tens of thousands of mails missing from the index. The
+                    # key tiebreak makes same-mtime groups deterministic, so the
+                    # tie cursor can resume inside one across passes.
+                    entries.sort(key=lambda e: (e[2], e[0]))
+                last_processed = None  # (maildir_key, mtime) of the last successful entry
+                pending = 0
+                batch_start = 0  # first entry of the current (uncommitted) batch
+                conn = db.connect()
+                try:
+                    conn.execute("BEGIN")
+                    for i, (maildir_key, path, mtime) in enumerate(entries):
+                        if since_watermark and stored_tie and mtime == stored_wm \
+                                and maildir_key <= stored_tie:
+                            # Candidate for "already processed in a previous
+                            # capped pass that stopped inside this same-mtime
+                            # group". VERIFY, don't trust: a file delivered LATER
+                            # with the same mtime and a sorting-before key would
+                            # otherwise be skipped forever. The message_locations
+                            # PK lookup is instant and only exists for mail this
+                            # indexer has actually seen.
+                            seen = conn.execute(
+                                "SELECT 1 FROM message_locations WHERE account=?"
+                                " AND disk_folder=? AND maildir_key=?",
+                                (account, disk_folder, maildir_key),
+                            ).fetchone()
+                            if seen:
+                                continue
+
+                        def _resume_before_i():
+                            """The entry at i was NOT processed: roll the resume
+                            point back to the last committed boundary."""
+                            return (entries[i - 1][0], entries[i - 1][2]) if i > 0 else None
+
+                        try:
+                            # SAVEPOINT: index_message writes identity/location
+                            # BEFORE the messages row, so a mid-write failure
+                            # must not leave partial writes committed for an
+                            # entry whose resume point is before it. Rollback to
+                            # the savepoint undoes exactly this entry; the
+                            # enclosing batch transaction is untouched.
+                            conn.execute("SAVEPOINT per_msg")
+                            ok = index_message(conn, account, disk_folder, maildir_key, path, mtime=mtime)
+                            conn.execute("RELEASE per_msg")
+                        except (sqlite3.Error, OSError) as exc:
+                            # DB busy, a constraint violation, or an unreadable
+                            # file: keep what's committed, stop this folder, and
+                            # leave the rest above the watermark for the next
+                            # run (a permanent-looking error retried per pass is
+                            # cheaper than mail silently missing forever).
+                            log.warning(
+                                "index: %s/%s failed at %s, deferring %d file(s): %s",
+                                account, disk_folder, path.name, len(entries) - i, exc,
+                            )
+                            deferred += 1
+                            try:
+                                conn.execute("ROLLBACK TO per_msg")
+                                conn.execute("RELEASE per_msg")
+                                conn.execute("COMMIT")
+                            except sqlite3.Error:
+                                try:
+                                    conn.execute("ROLLBACK")
+                                except Exception:
+                                    pass
+                                indexed -= pending
+                                # Rollback: only batches committed BEFORE the open
+                                # one survived — walk the resume point back to the
+                                # last committed boundary.
+                                last_processed = (
+                                    (entries[batch_start - 1][0], entries[batch_start - 1][2])
+                                    if batch_start > 0 else None
+                                )
+                            pending = 0
+                            break
+                        if ok:
+                            indexed += 1
+                            pending += 1
+                            last_processed = (maildir_key, mtime)
+                            if progress is not None:
+                                progress(indexed, path)
+                        # ok is False for a malformed/oversized message: permanent —
+                        # logged inside index_message, the folder continues. The
+                        # resume point deliberately does not advance to it, but a
+                        # later successful file may: malformed mail never enters
+                        # the index either way.
+                        if pending >= batch:
+                            conn.execute("COMMIT")
+                            # Truncate the WAL every batch during a FULL BACKFILL so
+                            # it can't balloon inside one huge folder ([Gmail]/All
+                            # Mail) — an unbounded -wal was OOM-killing the backfill.
+                            # We deliberately DON'T do this in the incremental
+                            # (since_watermark) path: TRUNCATE needs an exclusive
+                            # lock and was starving the post-sync hook's own writes
+                            # ("database is locked" 500s). Incremental runs touch few
+                            # files, so SQLite's non-blocking PASSIVE auto-checkpoint
+                            # is plenty.
+                            if not since_watermark:
+                                try:
+                                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                                except Exception:
+                                    pass
+                            conn.execute("BEGIN")
+                            pending = 0
+                            batch_start = i + 1
+                        if max_files is not None and indexed >= max_files:
+                            stop = True
+                            break
+                    if conn.in_transaction:
+                        conn.execute("COMMIT")
+                    if not since_watermark:
+                        try:
+                            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                        except Exception:
+                            pass
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK")
                     except Exception:
                         pass
-            except Exception:
-                try:
-                    conn.execute("ROLLBACK")
-                except Exception:
-                    pass
-                raise
-            finally:
-                conn.close()
-            # Advance the watermark only after the folder's writes committed,
-            # and never past a file this run did not process. Files at EXACTLY
-            # the watermark mtime (a same-mtime burst group, possibly larger
-            # than the per-run cap) are re-listed via the 1µs band below the
-            # watermark, and a tie cursor records how far processing got —
-            # so such a group is neither re-processed forever (starvation)
-            # nor lost when a run stops inside it. Watermarks are monotonic
-            # (never rewind) except after a detected clock-step rescan, where
-            # everything was reprocessed from zero anyway.
-            if since_watermark and last_processed is not None:
-                last_key, last_mt = last_processed
-                new_wm = last_mt
-                advanced = new_wm > stored_wm
-                rescanned = since == 0.0 and stored_wm > 0.0
-                if advanced or rescanned:
-                    db.set_setting_global(wm_key, repr(float(new_wm)))
-                # The tie cursor only ever moves FORWARD within its mtime: a
-                # file re-listed from the 1µs band below the watermark must
-                # not regress the cursor and reopen finished work.
-                if advanced or rescanned or (new_wm == stored_wm
-                        and (stored_tie is None or last_key > stored_tie)):
-                    db.set_setting_global(tie_wm_key, last_key)
+                    raise
+                finally:
+                    conn.close()
+                # Advance the watermark only after the folder's writes committed,
+                # and never past a file this run did not process. Files at EXACTLY
+                # the watermark mtime (a same-mtime burst group, possibly larger
+                # than the per-run cap) are re-listed via the 1µs band below the
+                # watermark, and a tie cursor records how far processing got —
+                # so such a group is neither re-processed forever (starvation)
+                # nor lost when a run stops inside it. Watermarks are monotonic
+                # (never rewind) except after a detected clock-step rescan, where
+                # everything was reprocessed from zero anyway.
+                if since_watermark and last_processed is not None:
+                    last_key, last_mt = last_processed
+                    new_wm = last_mt
+                    advanced = new_wm > stored_wm
+                    rescanned = since == 0.0 and stored_wm > 0.0
+                    if advanced or rescanned:
+                        db.set_setting_global(wm_key, repr(float(new_wm)))
+                    # The tie cursor only ever moves FORWARD within its mtime: a
+                    # file re-listed from the 1µs band below the watermark must
+                    # not regress the cursor and reopen finished work.
+                    if advanced or rescanned or (new_wm == stored_wm
+                            and (stored_tie is None or last_key > stored_tie)):
+                        db.set_setting_global(tie_wm_key, last_key)
             if stop:
                 break
     return {"indexed": indexed, "folders": folders, "skipped": False,

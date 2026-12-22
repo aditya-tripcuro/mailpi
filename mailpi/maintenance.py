@@ -497,69 +497,69 @@ def _sync_hook_last_error() -> dict | None:
     return rec
 
 
-def _inbox_stats(account: str, *, newer_than: float = 0.0,
-                 tie: tuple[float, str] | None = None,
-                 conn=None) -> dict:
-    """One scandir over <account>/INBOX/{cur,new}: newest file mtime and how
-    many files are candidates for "not yet indexed" — newer than the
-    watermark, or AT the watermark but past its tie cursor (a capped
-    same-mtime group can leave unprocessed members at exactly the watermark
-    mtime; without the cursor check they would read as zero lag).
-    INBOX-scoped by design — a full-store walk is ~10^5 files here."""
+def _dir_stats(dir_path, account: str, *, newer_than: float = 0.0,
+               tie: tuple[float, str] | None = None, conn=None) -> dict:
+    """One scandir over ONE INBOX subdir: newest file mtime and how many
+    files are candidates for "not yet indexed" — newer than that subdir's
+    watermark, or AT the watermark but not yet proven processed (inside the
+    tie group, done means message_locations holds the key; past the cursor
+    means the unprocessed tail of a capped group — always PENDING).
+    Verification runs AFTER the scandir (no DB connection held during the
+    directory walk on SD card)."""
     newest = 0.0
     recent = 0
     scan_errors: list[str] = []
     tie_band_unverified = False
     tie_mt, tie_key = tie if tie else (None, None)
-    for sub in ("cur", "new"):
-        d = maildir.MAILDIR_ROOT / account / "INBOX" / sub
-        if not d.is_dir():
-            # A missing expected dir (unavailable/unmounted Maildir) must
-            # never read as "nothing pending" — surface it like an error.
-            scan_errors.append(f"{account}/INBOX/{sub}: missing directory")
-            continue
+    if not dir_path.is_dir():
+        # A missing expected dir (unavailable/unmounted Maildir) must never
+        # read as "nothing pending" — surface it like an error.
+        return {"newest_mtime": None, "newer_than": 0,
+                "scan_errors": [f"{dir_path}: missing directory"],
+                "tie_band_unverified": False}
+    try:
+        with os.scandir(dir_path) as it:
+            entries = list(it)
+    except OSError as exc:
+        # An unreadable INBOX must never read as "clean / zero pending":
+        # surface it so the freshness gate cannot pass blind.
+        return {"newest_mtime": None, "newer_than": 0,
+                "scan_errors": [f"{dir_path}: {exc}"],
+                "tie_band_unverified": False}
+    for e in entries:
         try:
-            with os.scandir(d) as it:
-                entries = list(it)
-        except OSError as exc:
-            # An unreadable INBOX must never read as "clean / zero pending":
-            # surface it so the freshness gate cannot pass blind.
-            scan_errors.append(f"{d.name}: {exc}")
-            continue
-        for e in entries:
-            try:
-                if not e.is_file():
-                    continue
-                mt = e.stat().st_mtime
-            except OSError as exc:
-                # One file vanishing mid-scan (concurrent new/ -> cur/ rename,
-                # prune) must not abort the rest of the directory — but it IS
-                # recorded: an unreadable file must not read as "counted".
-                scan_errors.append(f"{d.parent.name}/{d.name}: {e.name}: {exc}")
+            if not e.is_file():
                 continue
-            if mt > newest:
-                newest = mt
-            if mt > newer_than:
+            mt = e.stat().st_mtime
+        except OSError as exc:
+            # One file vanishing mid-scan (concurrent new/ -> cur/ rename,
+            # prune) must not abort the rest of the directory — but it IS
+            # recorded: an unreadable file must not read as "counted".
+            scan_errors.append(f"{dir_path.name}: {e.name}: {exc}")
+            continue
+        if mt > newest:
+            newest = mt
+        if mt > newer_than:
+            recent += 1
+        elif tie_mt is not None and mt == tie_mt:
+            # Inside the watermark's same-mtime group the watermark alone
+            # proves nothing: keys at/before the tie cursor are done only
+            # if the indexer actually recorded a location (a late arrival
+            # with an unseen key is PENDING); keys past the cursor are the
+            # unprocessed tail of a capped group — always PENDING.
+            if maildir.message_key(e.name) > tie_key:
                 recent += 1
-            elif tie_mt is not None and mt == tie_mt:
-                # Inside the watermark's same-mtime group the watermark alone
-                # proves nothing: keys at/before the tie cursor are done only
-                # if the indexer actually recorded a location (a late arrival
-                # with an unseen key is PENDING); keys past the cursor are the
-                # unprocessed tail of a capped group — always PENDING.
-                if maildir.message_key(e.name) > tie_key:
+            elif conn is None:
+                tie_band_unverified = True
+                recent += 1  # cannot verify — count, never false-clean
+            else:
+                seen = conn.execute(
+                    "SELECT 1 FROM message_locations WHERE account=?"
+                    " AND disk_folder=? AND maildir_key=?",
+                    (account, "INBOX", maildir.message_key(e.name)),
+                ).fetchone()
+                if seen is None:
                     recent += 1
-                elif conn is None:
-                    tie_band_unverified = True
-                    recent += 1  # cannot verify — count, never false-clean
-                else:
-                    seen = conn.execute(
-                        "SELECT 1 FROM message_locations WHERE account=?"
-                        " AND disk_folder='INBOX' AND maildir_key=?",
-                        (account, maildir.message_key(e.name)),
-                    ).fetchone()
-                    if seen is None:
-                        recent += 1
     return {"newest_mtime": int(newest) if newest else None, "newer_than": recent,
             "scan_errors": scan_errors, "tie_band_unverified": tie_band_unverified}
 
@@ -620,30 +620,40 @@ def index_status(*, refresh: bool = False) -> dict:
     else:
         per_account = []
         for name in accounts_mod.list_real_account_names():
-            # Per-ACCOUNT INBOX watermark: comparing against a global max
-            # across all accounts/folders would let one current folder mask
-            # another account's stalled INBOX (estimate silently 0).
+            # Per-ACCOUNT, per-SUBDIR watermarks: a global max across
+            # accounts/folders would let one current folder mask another
+            # account's stalled INBOX (estimate silently 0); cur/ and new/
+            # advance independently (round-13 per-subdir indexer).
             with db.get_conn() as conn:
                 wm_raw = db.get_setting(
                     conn, f"search_scan_ts:{name}:INBOX")
                 tie_raw = db.get_setting(
                     conn, f"search_scan_ts:{name}:INBOX:tie")
-            try:
-                acct_wm = float(wm_raw or 0.0)
-            except (TypeError, ValueError):
-                acct_wm = 0.0
-            tie = (acct_wm, tie_raw) if tie_raw and acct_wm > 0 else None
-            # One scandir pass; tie-band verification opens the DB only
-            # when the scan found same-mtime candidates (never holding a
-            # read connection across the whole directory walk on SD card).
-            stats = _inbox_stats(name, newer_than=acct_wm, tie=tie)
-            if stats.get("tie_band_unverified") and tie:
-                # Verify tie-band candidates against recorded locations —
-                # the DB opens only when same-mtime candidates were found.
-                with db.get_conn() as conn:
-                    stats = _inbox_stats(name, newer_than=acct_wm, tie=tie,
-                                         conn=conn)
+            _ = wm_raw, tie_raw  # legacy keys kept only for reference
+            # Per-SUBDIR watermarks (cur/ and new/ advance independently —
+            # the indexer writes one watermark per subdir).
+            recent = 0
+            newest_file = 0.0
+            scan_errors: list[str] = []
             with db.get_conn() as conn:
+                for sub in ("cur", "new"):
+                    wm_raw = db.get_setting(
+                        conn, f"search_scan_ts:{name}:INBOX:{sub}")
+                    try:
+                        sub_wm = float(wm_raw or 0.0)
+                    except (TypeError, ValueError):
+                        sub_wm = 0.0
+                    tie_raw = db.get_setting(
+                        conn, f"search_scan_ts:{name}:INBOX:{sub}:tie")
+                    tie = ((sub_wm, tie_raw)
+                           if tie_raw and sub_wm > 0 else None)
+                    stats = _dir_stats(
+                        maildir.MAILDIR_ROOT / name / "INBOX" / sub,
+                        name, newer_than=sub_wm, tie=tie, conn=conn)
+                    recent += stats["newer_than"]
+                    scan_errors.extend(stats["scan_errors"])
+                    if stats["newest_mtime"]:
+                        newest_file = max(newest_file, stats["newest_mtime"])
                 newest_indexed = conn.execute(
                     "SELECT MAX(indexed_at) FROM messages WHERE account=?", (name,)
                 ).fetchone()[0]
@@ -652,15 +662,15 @@ def index_status(*, refresh: bool = False) -> dict:
                 "name": name,
                 "status": acct.get("status"),
                 "last_synced_at": acct.get("last_synced_at"),
-                # estimate: INBOX files with mtime above this account's INBOX
+                # estimate: INBOX files with mtime above their subdir's
                 # watermark (not an exact unindexed count — flag moves and
                 # re-saves bump mtimes too); tie-band members are
                 # location-verified when present
-                "inbox_unindexed_estimate": stats["newer_than"],
-                "inbox_newest_file_ts": stats["newest_mtime"],
+                "inbox_unindexed_estimate": recent,
+                "inbox_newest_file_ts": int(newest_file) if newest_file else None,
                 # non-empty when the INBOX could not be scanned: the estimate
                 # is then UNKNOWN, never "clean"
-                "inbox_scan_errors": stats["scan_errors"],
+                "inbox_scan_errors": scan_errors,
                 "newest_indexed_at": newest_indexed,
             })
 

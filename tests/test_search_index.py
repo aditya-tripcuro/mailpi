@@ -374,14 +374,14 @@ def test_new_file_in_new_dir_does_not_rewind_watermark(fresh_db, tmp_path):
     r1 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
     assert r1["indexed"] == 1
     wm_after_r1 = float(search.db.get_setting_global(
-        "search_scan_ts:Acct:INBOX") or 0)
+        "search_scan_ts:Acct:INBOX:new") or 0)
 
     # Second delivery into new/ — INBOX's own mtime is untouched by this.
     r2 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
     # Nothing new → no work, and the stored watermark must never go backwards.
     assert r2["indexed"] == 0
     wm_after_r2 = float(search.db.get_setting_global(
-        "search_scan_ts:Acct:INBOX") or 0)
+        "search_scan_ts:Acct:INBOX:new") or 0)
     assert wm_after_r2 >= wm_after_r1 > 0
 
     # A genuinely newer file is still picked up on the next pass.
@@ -443,7 +443,7 @@ def test_clock_step_rescan_clears_tie_cursor(fresh_db, tmp_path):
     now = _t.time()
     os.utime(p, (now, now))
     assert search._index_folders(["Acct"], since_watermark=True, max_files=None)["indexed"] == 1
-    wm_key = "search_scan_ts:Acct:INBOX"
+    wm_key = "search_scan_ts:Acct:INBOX:cur"
 
     # Simulate the clock having been AHEAD of the files: wm above subdir
     # mtimes triggers the guard on the next pass.
@@ -476,7 +476,7 @@ def test_unreadable_file_stops_folder_and_retries(fresh_db, tmp_path):
     try:
         r1 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
         assert r1["indexed"] == 1  # file 1 only; stopped at the unreadable one
-        wm_key = "search_scan_ts:Acct:INBOX"
+        wm_key = "search_scan_ts:Acct:INBOX:cur"
         wm = float(search.db.get_setting_global(wm_key) or 0)
         mtime2 = os.stat(p2).st_mtime
         assert wm < mtime2  # watermark did NOT move past the failed file
@@ -502,24 +502,23 @@ def test_scan_stat_failure_defers_folder_without_watermark_advance(fresh_db, tmp
     for i in (1, 2, 3):
         _write_eml(cur, f"{i}.s{i}:2,S", _mk(body=f"scanfail-{i}", msgid=f"<sf{i}@x>"))
 
-    real = maildir.iter_messages
+    real = maildir.iter_dir_messages
 
-    def flaky_iter(folder_dir, subdirs=("cur", "new"), since_mtime=0.0,
-                   strict_mtime=False):
+    def flaky_iter(dir_path, since_mtime=0.0, strict_mtime=False):
         yielded = 0
-        for item in real(folder_dir, subdirs, since_mtime, strict_mtime):
+        for item in real(dir_path, since_mtime, strict_mtime):
             yield item
             yielded += 1
             if yielded == 1 and strict_mtime:
                 raise OSError("stat failed mid-scan")
 
-    monkeypatch.setattr(search.maildir, "iter_messages", flaky_iter)
+    monkeypatch.setattr(search.maildir, "iter_dir_messages", flaky_iter)
     r1 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
     assert r1["deferred"] >= 1
-    wm = float(search.db.get_setting_global("search_scan_ts:Acct:INBOX") or 0)
+    wm = float(search.db.get_setting_global("search_scan_ts:Acct:INBOX:cur") or 0)
     assert wm == 0.0  # watermark never advanced past unseen mail
 
-    monkeypatch.setattr(search.maildir, "iter_messages", real)
+    monkeypatch.setattr(search.maildir, "iter_dir_messages", real)
     r2 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
     assert r2["indexed"] == 3
     assert search.search_messages("scanfail-3")["total"] == 1
@@ -539,7 +538,7 @@ def test_late_arrival_same_mtime_never_skipped(fresh_db, tmp_path):
     r1 = search._index_folders(["Acct"], since_watermark=True, max_files=None)
     assert r1["indexed"] == 1
     assert abs(float(search.db.get_setting_global(
-        "search_scan_ts:Acct:INBOX") or 0) - t) < 1
+        "search_scan_ts:Acct:INBOX:cur") or 0) - t) < 1
 
     # LATER delivery with the SAME mtime and a key BEFORE the tie cursor:
     # blind key-compare would skip this file forever.

@@ -246,9 +246,9 @@ def test_index_status_estimate_is_per_account(fresh_db, tmp_path, monkeypatch):
     import time as _t
     with fresh_db.get_conn() as conn:
         fresh_db.set_setting(
-            conn, "search_scan_ts:AcctA:INBOX", repr(float(_t.time() + 60)))
+            conn, "search_scan_ts:AcctA:INBOX:cur", repr(float(_t.time() + 60)))
         fresh_db.set_setting(
-            conn, "search_scan_ts:AcctB:INBOX", repr(0.0))
+            conn, "search_scan_ts:AcctA:INBOX:new", repr(float(_t.time() + 60)))
 
     rep = maintenance.index_status(refresh=True)
     est = {a["name"]: a["inbox_unindexed_estimate"] for a in rep["accounts"]}
@@ -380,7 +380,7 @@ def test_tie_cursor_drains_forward_only(fresh_db, tmp_path):
     # One capped pass inside the pair: wm=t, tie=first key.
     r1 = search._index_folders(["Acct"], since_watermark=True, max_files=1)
     assert r1["indexed"] == 1
-    wm = float(search.db.get_setting_global("search_scan_ts:Acct:INBOX") or 0)
+    wm = float(search.db.get_setting_global("search_scan_ts:Acct:INBOX:cur") or 0)
     assert abs(wm - t) < 1
 
     # Next uncapped pass drains the rest — and a third pass does no work

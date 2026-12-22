@@ -153,6 +153,27 @@ def iter_messages(folder_dir: Path, subdirs=("cur", "new"), since_mtime: float =
             yield message_key(f.name), f, mt
 
 
+def iter_dir_messages(dir_path: Path, since_mtime: float = 0.0,
+                      strict_mtime: bool = False):
+    """Yield ``(maildir_key, path, mtime)`` for message files in ONE directory
+    (no cur/new split — the caller owns which dir it walks). stat() failures
+    raise OSError when ``strict_mtime`` (see iter_messages)."""
+    if not dir_path.is_dir():
+        return
+    for f in dir_path.iterdir():
+        try:
+            if not f.is_file():
+                continue
+            mt = f.stat().st_mtime
+        except OSError:
+            if strict_mtime:
+                raise
+            continue
+        if mt <= since_mtime:
+            continue
+        yield message_key(f.name), f, mt
+
+
 def disk_to_himalaya_folder(disk_folder: str) -> str:
     """Best-effort map an on-disk Maildir++ folder name to himalaya's slash
     form for display/filtering (``[Gmail].All Mail`` -> ``[Gmail]/All Mail``).
