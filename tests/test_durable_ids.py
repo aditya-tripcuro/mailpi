@@ -630,3 +630,27 @@ def test_read_by_mid_falls_back_past_unreadable_dir(fresh_db, tmp_path):
         assert search.read_by_mid(mid) is not None  # still resolves via cur/
     finally:
         os.chmod(_root(tmp_path) / "Work" / "INBOX" / "new", 0o755)
+
+
+def test_estimate_accurate_after_completed_pass(fresh_db, tmp_path, monkeypatch):
+    """codex round 11: on the normal scan path (no scan errors) the tie-band
+    must be location-VERIFIED — a fully indexed INBOX reads estimate 0, not
+    falsely stale."""
+    import os
+
+    from mailpi import maintenance
+
+    cur = _root(tmp_path) / "Acct" / "INBOX" / "cur"
+    cur.mkdir(parents=True, exist_ok=True)
+    t = 1_795_000_000.0
+    for i, key in enumerate(("1.a", "2.b"), start=1):
+        p = _write_eml(cur, f"{key}:2,S", _mk(body=f"done-{i}", msgid=f"<dn{i}@x>"))
+        os.utime(p, (t, t))
+    r = search._index_folders(["Acct"], since_watermark=True, max_files=None)
+    assert r["indexed"] == 2
+    monkeypatch.setattr("mailpi.accounts.list_real_account_names", lambda: ["Acct"])
+
+    rep = maintenance.index_status(refresh=True)
+    acct = rep["accounts"][0]
+    assert acct["inbox_unindexed_estimate"] == 0, (
+        "fully-indexed INBOX must not read as falsely stale on the normal path")

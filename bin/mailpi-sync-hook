@@ -138,6 +138,16 @@ def _clear_events(names: tuple[str, ...], before: float | None = None) -> None:
             return
         events = prev.get("events")
         if not isinstance(events, dict):
+            # Legacy flat format {"at","event","base_url","error"}: normalize
+            # before applying resolution, so _resolved sees proper entries.
+            events = {}
+            if prev.get("event"):
+                events[prev["event"]] = {
+                    "at": prev.get("at"), "error": prev.get("error"),
+                    "base_url": prev.get("base_url"),
+                }
+        events = prev.get("events")
+        if not isinstance(events, dict):
             _marker_path().unlink()
             return
         def _resolved(name: str) -> bool:
@@ -149,7 +159,11 @@ def _clear_events(names: tuple[str, ...], before: float | None = None) -> None:
             if not isinstance(entry, dict):
                 return True
             try:
-                stamped = time.mktime(time.strptime(
+                # Stamps are UTC ("%Y-%m-%dT%H:%M:%SZ") — calendar.timegm
+                # parses them as UTC; time.mktime would misread them as
+                # local time (under Asia/Kolkata a newer failure would look
+                # 5.5h older and get wrongly cleared).
+                stamped = __import__("calendar").timegm(time.strptime(
                     str(entry.get("at", "")), "%Y-%m-%dT%H:%M:%SZ"))
             except (ValueError, TypeError):
                 return True  # unparseable stamp: this invocation owns it

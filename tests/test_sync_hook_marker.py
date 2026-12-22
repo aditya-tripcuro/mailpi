@@ -239,3 +239,33 @@ def test_scoped_clear_keeps_newer_same_event_failure(iso):
     marker = _marker(iso)
     assert marker is not None, "a NEWER same-event failure must survive"
     assert "newer cycle start failure" in marker["events"]["start"]["error"]
+
+
+def test_non_utc_tz_newer_failure_survives_scoped_clear(iso, monkeypatch):
+    """codex round 11, live bug: stamps are UTC but time.mktime parses them
+    as LOCAL time — under a non-UTC TZ a newer failure looked 5.5h older and
+    was wrongly cleared. Uses calendar.timegm; verified under TZ=Asia/Kolkata
+    with a NEWER same-event failure."""
+    import subprocess
+    import sys
+    import time as _t
+
+    now_epoch = _t.time()
+    newer = _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime(now_epoch + 600))  # 10min ahead
+    Path(iso["MAILPI_DATA_DIR"], "sync-hook-last-error").write_text(json.dumps({
+        "at": newer, "events": {
+            "stop": {"at": newer, "error": "newer stop failure", "base_url": "u"},
+        }}))
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("MAILPI_DATA_DIR", "MAILPI_WEB_URL", "MAILPI_WEB_PORT")}
+    env.update({"HOME": iso["home"], "MAILPI_DATA_DIR": iso["MAILPI_DATA_DIR"],
+                "TZ": "Asia/Kolkata", "PATH": os.environ.get("PATH", ""),
+                "MAILPI_WEB_PORT": str(_serve([204, 204]))})
+    r = subprocess.run(
+        [sys.executable, str(HOOK), "stop", "success"],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert r.returncode == 0, r.stderr
+    marker = _marker(iso)
+    assert marker is not None, "UTC stamp must not be misread under non-UTC TZ"
+    assert "newer stop failure" in marker["events"]["stop"]["error"]

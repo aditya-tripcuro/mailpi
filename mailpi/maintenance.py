@@ -509,6 +509,7 @@ def _inbox_stats(account: str, *, newer_than: float = 0.0,
     newest = 0.0
     recent = 0
     scan_errors: list[str] = []
+    tie_band_unverified = False
     tie_mt, tie_key = tie if tie else (None, None)
     for sub in ("cur", "new"):
         d = maildir.MAILDIR_ROOT / account / "INBOX" / sub
@@ -549,6 +550,7 @@ def _inbox_stats(account: str, *, newer_than: float = 0.0,
                 if maildir.message_key(e.name) > tie_key:
                     recent += 1
                 elif conn is None:
+                    tie_band_unverified = True
                     recent += 1  # cannot verify — count, never false-clean
                 else:
                     seen = conn.execute(
@@ -559,7 +561,7 @@ def _inbox_stats(account: str, *, newer_than: float = 0.0,
                     if seen is None:
                         recent += 1
     return {"newest_mtime": int(newest) if newest else None, "newer_than": recent,
-            "scan_errors": scan_errors}
+            "scan_errors": scan_errors, "tie_band_unverified": tie_band_unverified}
 
 
 def index_status(*, refresh: bool = False) -> dict:
