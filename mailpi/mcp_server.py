@@ -36,10 +36,11 @@ async def list_envelopes(
     `after 2026-05-16 and before 2026-05-18`.
 
     himalaya dates are day-granular and there is NO relative-time filter — for
-    a sub-day window (e.g. "the last hour") omit `query`, take the recent
-    envelopes, and filter them by their `date` field yourself. An unrecognized
-    query (colon syntax, `since:"1h"`, etc.) is ignored rather than failing the
-    call, so the listing still returns.
+    any time-window question use `search_messages` instead (it supports
+    `since:30m`/`since:1h` and reports `filters_applied`). Caution: an
+    untranslatable `query` (e.g. `since:"1h"`) currently degrades to an
+    UNFILTERED newest-N listing, so its `date` fields are NOT evidence that a
+    window was applied — never conclude "no new mail" from this tool.
     """
     from mailpi import himalaya
 
@@ -57,22 +58,26 @@ async def search_messages(
     offset: int = 0,
 ) -> dict:
     """Full-text search across ALL locally-indexed mail (every account+folder).
-
-    Unlike `list_envelopes` (a day-granular, single-folder IMAP filter), this
-    queries a local SQLite FTS5 index of message headers AND decoded bodies, so
-    it finds words inside message text and spans accounts in one call.
+    This is the PRIMARY tool for "what arrived recently" questions — it spans
+    accounts, matches inside bodies, and supports sub-day windows.
 
     Query grammar: bare words match subject/body/from/to; `from:x` `to:x`
     `subject:x` `body:x` scope to a field; `account:NAME` `folder:INBOX`
-    `after:YYYY-MM-DD` `before:YYYY-MM-DD` filter; `"quoted phrase"` and a
-    trailing `*` (prefix) are supported. The `account`/`folder`/`after`/`before`
-    arguments override any inline filter of the same name.
+    `after:X` `before:X` filter — X is `YYYY-MM-DD` OR a relative span like
+    `30m` `2h` `1d` (so `since:1h` == the last hour, arrival-based); `"quoted
+    phrase"` and a trailing `*` (prefix) are supported. The `account`/`folder`/
+    `after`/`before` arguments override any inline filter of the same name.
+    Windows compare ARRIVAL time (mbsync delivery), falling back to the RFC
+    Date: header for old rows.
 
-    Returns `{query, total, limit, offset, hits:[{account, folder, from,
-    subject, date, snippet, path, ...}]}`. Open a hit's full body with
-    `read_message` is NOT reliable here (maildir ids are unstable) — the hit
-    carries `account`+`folder` you can pass to `list_envelopes`/`read_message`
-    for a fresh id, or use the web UI's open link.
+    Returns `{query, total, limit, offset, filters_applied, hits:[...]}`.
+    ALWAYS check `filters_applied` — it reports the effective epoch window
+    actually used, so you can verify the cutoff instead of assuming it.
+    Each hit carries `mid` (durable id — survives index rebuilds) and `uid`
+    (IMAP UID for flag/move). Open a hit with `read_message_by_mid(hit.mid)`;
+    `uid` + `account` + `folder` work directly with `flag_message`/`move_message`.
+    If freshness matters, check `index_status` first: an unindexed message
+    cannot be found by any search tool.
     """
     import asyncio
 
@@ -91,12 +96,31 @@ async def search_messages(
 
 
 @mcp.tool()
+async def read_message_by_mid(mid: str) -> dict:
+    """Read a single message by its durable id (`mid` from a search hit).
+    Reliable across index rebuilds and folder moves — prefer this over
+    `read_message` for anything you found via `search_messages`. Returns
+    headers + body."""
+    import asyncio
+
+    from mailpi import search
+
+    message = await asyncio.to_thread(search.read_by_mid, mid)
+    if message is None:
+        return {"error": "not_found",
+                "message": f"no on-disk copy resolves for mid {mid!r}"}
+    return message
+
+
+@mcp.tool()
 async def read_message(
     account: str,
     message_id: str,
     folder: str = "INBOX",
 ) -> dict:
-    """Read a single message by id from an account+folder. Returns headers + body."""
+    """Read a single message by id from an account+folder. Returns headers + body.
+    For messages found via `search_messages`, prefer `read_message_by_mid` —
+    ids here are IMAP UIDs, only valid for the folder you listed."""
     from mailpi import himalaya
 
     return await himalaya.read_message(account, message_id, folder)
@@ -278,6 +302,22 @@ def storage_report(fresh_du: bool = False) -> dict:
     from mailpi import maintenance
 
     return maintenance.storage_report(fresh_du=fresh_du)
+
+
+@mcp.tool()
+def index_status(refresh: bool = False) -> dict:
+    """Search-index freshness — check this BEFORE trusting windowed searches
+    ("last hour" etc.). An unindexed message is invisible to every search tool.
+
+    Returns per-account `inbox_unindexed_estimate` (files newer than the index
+    watermark — an estimate, not an exact count), `newest_indexed_at` vs
+    `inbox_newest_file_ts`, the `last_index_run` record (a crashed run is
+    recorded as an error, not silently dropped), and `sync_hook_last_error`
+    (delivery failures of the post-sync trigger). Cached ~60s unless
+    refresh=True."""
+    from mailpi import maintenance
+
+    return maintenance.index_status(refresh=refresh)
 
 
 if __name__ == "__main__":

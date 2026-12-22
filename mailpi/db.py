@@ -478,6 +478,24 @@ def _migrate_identity(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_mid ON messages(mid)")
 
 
+def _migrate_arrival(conn: sqlite3.Connection) -> None:
+    """Additive: `messages.arrival_ts` — the .eml file's mtime at index time.
+
+    mbsync names every maildir file with its local delivery/download epoch and
+    preserves mtime, so this is the *arrival* clock agents actually want for
+    "what landed in the last hour" windows (an RFC Date: header is the sender's
+    clock). Window filters fall back to `date_ts` where arrival is NULL (rows
+    indexed before this column existed) until `search.repair_index` backfills.
+
+    The companion index is deliberately NOT created here: migrate() runs inside
+    the uvicorn lifespan under mailpi-deploy's 60s health timeout, and building
+    an index over a 1.3 GB table on SD card can exceed that. It is created
+    offline by `bin/mailpi-index --repair` / `search.repair_index`."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+    if cols and "arrival_ts" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN arrival_ts INTEGER")
+
+
 def search_index_available() -> bool:
     """True iff the messages_fts virtual table exists (FTS5 present)."""
     with get_conn() as conn:
@@ -500,6 +518,7 @@ def migrate(db_path: Path | str | None = None) -> None:
         _migrate_api_audit_source_ip(conn)
         _migrate_search_schema(conn)
         _migrate_identity(conn)
+        _migrate_arrival(conn)
         _seed_categories(conn)
     finally:
         conn.close()
@@ -1829,8 +1848,16 @@ def upsert_message_summary(
 # Columns returned to callers for each hit (snippet/rank appended by the query).
 _SEARCH_COLS = (
     "m.account, m.folder, m.disk_folder, m.maildir_key, m.rfc822_id, m.path, "
-    "m.from_text, m.to_text, m.subject, m.date_iso, m.date_ts"
+    "m.mid, m.arrival_ts, m.from_text, m.to_text, m.subject, m.date_iso, m.date_ts"
 )
+
+# Window bounds compare the *arrival* clock first (messages.arrival_ts, the
+# mbsync delivery/download mtime agents actually mean by "the last hour") and
+# fall back to the RFC Date:-derived date_ts for rows indexed before arrival
+# existed. Written as an OR over two indexed columns so SQLite can use
+# idx_messages_arrival_ts / idx_messages_date_ts instead of scanning.
+_AFTER_SQL = "(m.arrival_ts >= :after_ts OR (m.arrival_ts IS NULL AND m.date_ts >= :after_ts))"
+_BEFORE_SQL = "(m.arrival_ts < :before_ts OR (m.arrival_ts IS NULL AND m.date_ts < :before_ts))"
 
 
 def search_messages_raw(
@@ -1865,10 +1892,10 @@ def search_messages_raw(
         where.append("m.folder = :folder")
         params["folder"] = folder
     if after_ts is not None:
-        where.append("m.date_ts >= :after_ts")
+        where.append(_AFTER_SQL)
         params["after_ts"] = int(after_ts)
     if before_ts is not None:
-        where.append("m.date_ts < :before_ts")
+        where.append(_BEFORE_SQL)
         params["before_ts"] = int(before_ts)
     where_sql = " AND ".join(where)
     with get_conn() as conn:
@@ -1915,20 +1942,42 @@ def list_messages_meta(
     if folder:
         where.append("m.folder = :folder"); params["folder"] = folder
     if after_ts is not None:
-        where.append("m.date_ts >= :after_ts"); params["after_ts"] = int(after_ts)
+        where.append(_AFTER_SQL); params["after_ts"] = int(after_ts)
     if before_ts is not None:
-        where.append("m.date_ts < :before_ts"); params["before_ts"] = int(before_ts)
+        where.append(_BEFORE_SQL); params["before_ts"] = int(before_ts)
     where_sql = " AND ".join(where)
+    # When a window is active, order by the same effective timestamp the
+    # bounds compare (arrival first, Date fallback) so newest-*arrived* is
+    # newest-first; without a window keep date_ts ordering so the plain index
+    # still serves the sort.
+    order = ("COALESCE(m.arrival_ts, m.date_ts) DESC"
+             if (after_ts is not None or before_ts is not None)
+             else "m.date_ts DESC")
     with get_conn() as conn:
         total = conn.execute(
             f"SELECT COUNT(*) FROM messages m WHERE {where_sql}", params
         ).fetchone()[0]
         rows = conn.execute(
             f"SELECT {_SEARCH_COLS}, 0.0 AS rank, '' AS snippet FROM messages m "
-            f"WHERE {where_sql} ORDER BY m.date_ts DESC LIMIT :limit OFFSET :offset",
+            f"WHERE {where_sql} ORDER BY {order} LIMIT :limit OFFSET :offset",
             {**params, "limit": limit_i, "offset": offset_i},
         ).fetchall()
     return int(total or 0), [dict(r) for r in rows]
+
+
+def locations_for_mid(mid: str) -> list[dict]:
+    """Every recorded on-disk copy of a durable message id, newest-seen first.
+
+    ``read_by_mid`` walks these in order: if the newest copy was pruned or
+    moved since the last scan, an older copy (e.g. [Gmail]/All Mail) still
+    resolves."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT account, disk_folder, maildir_key, folder, path, seen_at"
+            " FROM message_locations WHERE mid=? ORDER BY seen_at DESC",
+            (mid,),
+        ).fetchall()
+    return [dict(r) for r in rows]
 
 
 def index_stats() -> dict:

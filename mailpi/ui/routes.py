@@ -1872,11 +1872,17 @@ def _search_hit_view(hit: dict) -> dict:
 def _run_search(q: str, account: str | None, page: int) -> dict:
     page = max(1, int(page or 1))
     per = 25
-    res = search_mod.search_messages(
-        q, account=account or None, limit=per, offset=(page - 1) * per
-    )
-    hits = [_search_hit_view(h) for h in res.get("hits", [])]
-    total = int(res.get("total") or 0)
+    try:
+        res = search_mod.search_messages(
+            q, account=account or None, limit=per, offset=(page - 1) * per
+        )
+        hits = [_search_hit_view(h) for h in res.get("hits", [])]
+        total = int(res.get("total") or 0)
+        error = res.get("error")
+    except search_mod.QueryFilterError as exc:
+        # An invalid date/window filter (after:not-a-date, since:xyz) now fails
+        # loud instead of silently unfiltering — show it as a search error.
+        hits, total, error = [], 0, str(exc)
     return {
         "q": q,
         "hits": hits,
@@ -1885,7 +1891,7 @@ def _run_search(q: str, account: str | None, page: int) -> dict:
         "has_more": page * per < total,
         "next_page": page + 1,
         "selected_account": account or "",
-        "error": res.get("error"),
+        "error": error,
     }
 
 

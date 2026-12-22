@@ -1,0 +1,13 @@
+[Unit]
+Description=Run the mailpi incremental index pass every 5 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+AccuracySec=1min
+# Freshness must not depend on mailpi-web's post-sync hook reaching the app
+# (a misconfigured URL used to freeze indexing silently for weeks). This timer
+# is the backstop that keeps the search index current regardless.
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,14 @@
+[Unit]
+Description=Mailpi incremental search-index pass (freshness backstop for the sync-hook indexer)
+After=mailpi-web.service
+
+[Service]
+Type=oneshot
+# flock: mutually exclude the web app's in-process index worker and each other
+# run (SQLite busy_timeout would otherwise turn contention into deferrals).
+# -E 0 = exit 0 when the lock is held (skip silently — a timer overlap is not
+# a failure) and never stack behind the nightly maintenance/VACUUM run.
+ExecStart=/usr/bin/flock -n -E 0 %h/.config/mailpi/mailpi-index.lock %h/mailpi-live/bin/mailpi-index --run-once
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=900

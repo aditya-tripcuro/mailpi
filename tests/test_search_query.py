@@ -1,4 +1,6 @@
 """Unit tests for the search query grammar (mailpi.search.parse_query)."""
+import pytest
+
 from mailpi import search
 
 
@@ -61,9 +63,42 @@ def test_double_quote_in_term_is_escaped():
     assert '""' in match
 
 
-def test_bad_date_ignored():
-    _, filters = search.parse_query("x after:not-a-date")
-    assert filters["after_ts"] is None
+def test_bad_date_raises_not_silently_dropped():
+    """An invalid filter value must fail loud (QueryFilterError) — the old
+    silent-drop behavior made unfiltered newest-N look like "no new mail"
+    (observed 2026-10-22)."""
+    with pytest.raises(search.QueryFilterError):
+        search.parse_query("x after:not-a-date")
+    with pytest.raises(search.QueryFilterError):
+        search.parse_query("x since:xyz")
+
+
+def test_relative_windows_resolve_against_now():
+    now = 1_800_000_000
+    match, filters = search.parse_query("x since:1h", now=now)
+    assert filters["after_ts"] == now - 3600
+    _, filters = search.parse_query("x since:30m", now=now)
+    assert filters["after_ts"] == now - 1800
+    _, filters = search.parse_query("x since:1h30m", now=now)
+    assert filters["after_ts"] == now - 5400
+    _, filters = search.parse_query("x before:1h", now=now)
+    # before: must NOT add the calendar +1 day to a relative bound
+    assert filters["before_ts"] == now - 3600
+    _, filters = search.parse_query("x after:2h until:30m", now=now)
+    assert filters["after_ts"] == now - 7200
+    assert filters["before_ts"] == now - 1800
+
+
+def test_relative_window_unit_combinations_and_errors():
+    now = 1_800_000_000
+    _, filters = search.parse_query("x since:90s", now=now)
+    assert filters["after_ts"] == now - 90
+    _, filters = search.parse_query("x since:2d", now=now)
+    assert filters["after_ts"] == now - 2 * 86400
+    with pytest.raises(search.QueryFilterError):
+        search.parse_query("x since:0m", now=now)
+    with pytest.raises(search.QueryFilterError):
+        search.parse_query("x since:2026-13-40", now=now)
 
 
 def test_boolean_operators_pass_through():

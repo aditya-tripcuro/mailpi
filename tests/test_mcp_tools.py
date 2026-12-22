@@ -1,0 +1,72 @@
+"""MCP server tool surface: registration, schemas, and the durable-id /
+freshness tool round-trips. (Token auth on these tools is Phase 2 and gets
+its own module; this file pins the Phase-1 contract.)"""
+import asyncio
+
+from email.message import EmailMessage
+
+from mailpi import mcp_server
+
+EXPECTED_TOOLS = {
+    "list_accounts", "list_envelopes", "search_messages", "read_message",
+    "read_message_by_mid", "send_message", "save_draft", "flag_message",
+    "move_message", "get_entity", "search_entities", "upsert_entity",
+    "link_entity_to_message", "get_entities_in_message", "delete_entity",
+    "health", "storage_report", "index_status",
+}
+
+
+def test_all_tools_registered_with_valid_schemas():
+    """FastMCP registration must survive tool changes: every expected tool is
+    present and its JSON schema is a well-formed object (a broken decorator or
+    signature would surface here, not in production)."""
+    tools = asyncio.run(mcp_server.mcp.list_tools())
+    names = {t.name for t in tools}
+    missing = EXPECTED_TOOLS - names
+    assert not missing, f"tools missing from MCP registration: {missing}"
+    for t in tools:
+        if t.name in EXPECTED_TOOLS:
+            assert isinstance(t.inputSchema, dict)
+            assert t.inputSchema.get("type") == "object"
+
+
+def _write_eml(dir_path, name, msg):
+    dir_path.mkdir(parents=True, exist_ok=True)
+    p = dir_path / name
+    p.write_bytes(msg.as_bytes())
+    return p
+
+
+async def test_search_and_read_by_mid_tool_roundtrip(fresh_db, tmp_path):
+    m = EmailMessage()
+    m["Subject"] = "Invoice"
+    m["From"] = "a@b.com"
+    m["To"] = "me@x.com"
+    m["Message-ID"] = "<mcp1@x>"
+    m["Date"] = "Sat, 02 May 2026 10:00:00 +0000"
+    m.set_content("mcp-roundtrip-body")
+    p = _write_eml(tmp_path / "Mail" / "Work" / "INBOX" / "cur",
+                   "1.a,U=7:2,S", m)
+    conn = fresh_db.connect()
+    from mailpi import search
+    assert search.index_message(conn, "Work", "INBOX", "1.a,U=7", p)
+    conn.close()
+
+    res = await mcp_server.search_messages("mcp-roundtrip-body")
+    assert res["total"] == 1
+    hit = res["hits"][0]
+    assert hit["mid"] and hit["uid"] == "7"
+
+    msg = await mcp_server.read_message_by_mid(hit["mid"])
+    assert "Invoice" in (msg.get("subject") or "")
+    assert msg["id"] == hit["mid"]
+
+    missing = await mcp_server.read_message_by_mid("m_zzzzzzzzzzzzzzzzzzzzzzzzzz")
+    assert missing.get("error") == "not_found"
+
+
+def test_index_status_tool(fresh_db):
+    out = mcp_server.index_status()
+    assert "accounts" in out
+    assert "last_index_run" in out
+    assert "sync_hook_last_error" in out

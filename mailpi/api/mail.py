@@ -188,7 +188,10 @@ async def search(
     Unlike `/envelopes` (single-folder, day-granular IMAP filter), this matches
     inside message bodies and spans accounts. Query grammar mirrors the MCP
     `search_messages` tool: bare words + `from:`/`to:`/`subject:`/`body:` field
-    scopes and `account:`/`folder:`/`after:`/`before:` filters.
+    scopes and `account:`/`folder:`/`after:`/`before:` filters. `after:`/`before:`
+    accept `YYYY-MM-DD` or relative spans (`30m`/`2h`/`1d`); the response's
+    `filters_applied` reports the effective epoch window actually used, and
+    each hit carries `mid` (durable id → `/messages/by-mid/{mid}`) and `uid`.
     """
     if limit < _MIN_SIZE or limit > _MAX_SIZE:
         raise HTTPException(
@@ -200,16 +203,51 @@ async def search(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="offset must be >= 0",
         )
-    return await asyncio.to_thread(
-        search_mod.search_messages,
-        q,
-        account=account,
-        folder=folder,
-        after=after,
-        before=before,
-        limit=limit,
-        offset=offset,
-    )
+    try:
+        return await asyncio.to_thread(
+            search_mod.search_messages,
+            q,
+            account=account,
+            folder=folder,
+            after=after,
+            before=before,
+            limit=limit,
+            offset=offset,
+        )
+    except search_mod.QueryFilterError as exc:
+        # Fail loud with the envelope code surfaced via detail (see main.py's
+        # 422 mapping) — an invalid filter never silently unfilters.
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"error": "unsupported_query", "detail": str(exc)},
+        ) from exc
+
+
+@router.get("/messages/by-mid/{mid}")
+async def read_message_by_mid(
+    mid: str,
+    _token: dict = Depends(auth.bearer_required("read")),
+) -> dict:
+    """Read a message by its durable public id (`mid` on every search hit).
+
+    The reliable search→read round-trip: the mid survives index rebuilds and
+    resolves across every on-disk copy (folder moves, prunes). Registered
+    BEFORE `/messages/{message_id}` so the literal `by-mid` prefix is never
+    swallowed by the `{message_id}` path param (FastAPI matches in declaration
+    order)."""
+    import re as _re
+
+    if not _re.fullmatch(r"m_[a-z2-7]+", mid or ""):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=f"unknown mid: {mid!r}"
+        )
+    message = await asyncio.to_thread(search_mod.read_by_mid, mid)
+    if message is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"no on-disk copy resolves for mid: {mid!r}",
+        )
+    return message
 
 
 @router.get("/messages-in-thread")

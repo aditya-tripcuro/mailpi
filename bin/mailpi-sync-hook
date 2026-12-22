@@ -22,6 +22,7 @@ The second arg for `stop` is systemd's $SERVICE_RESULT ("success", "exit-code",
 import json
 import os
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -43,11 +44,49 @@ def _base_url() -> str:
     return f"http://127.0.0.1:{port}"
 
 
-def _post(payload: dict, path: str = "/ui/internal/sync-hook") -> int:
+def _marker_path() -> Path:
+    # MAILPI_DATA_DIR honored directly (this script is stdlib-only and must
+    # not import mailpi.config, which pulls venv-only dependencies).
+    data_dir = os.environ.get("MAILPI_DATA_DIR") or str(
+        Path.home() / ".local" / "share" / "mailpi"
+    )
+    return Path(data_dir) / "sync-hook-last-error"
+
+
+def _write_marker(event: str, error: str) -> None:
+    """Record a failed/undeliverable hook POST so the staleness that follows is
+    *visible* (index_status / mailpi-doctor read this). Atomic write; a failure
+    here must never break the sync unit, so all errors are swallowed."""
+    payload = json.dumps({
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "event": event,
+        "base_url": _base_url(),
+        "error": error[:500],
+    })
+    try:
+        p = _marker_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(payload)
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def _clear_marker() -> None:
+    try:
+        _marker_path().unlink()
+    except OSError:
+        pass
+
+
+def _post(payload: dict, path: str = "/ui/internal/sync-hook",
+          event: str = "sync") -> bool:
     token = _read_token()
     if not token:
         sys.stderr.write("[mailpi-sync-hook] missing token; skipping\n")
-        return 0  # don't fail the systemd unit
+        _write_marker(event, "missing sync-hook token (~/.config/mailpi/sync-hook.token)")
+        return False  # don't fail the systemd unit, but don't hide it either
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         f"{_base_url()}{path}",
@@ -61,10 +100,11 @@ def _post(payload: dict, path: str = "/ui/internal/sync-hook") -> int:
     # Default SSL context: full certificate verification for https targets.
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
-            return r.status
+            return 200 <= r.status < 300
     except Exception as exc:
         sys.stderr.write(f"[mailpi-sync-hook] post failed: {exc}\n")
-        return 0
+        _write_marker(event, f"{type(exc).__name__}: {exc}")
+        return False
 
 
 def main() -> int:
@@ -73,19 +113,27 @@ def main() -> int:
         return 2
     phase = sys.argv[1]
     if phase == "start":
-        _post({"event": "start"})
+        if not _post({"event": "start"}, event="start"):
+            pass  # marker records it; the unit proceeds regardless
     elif phase == "stop":
         result = sys.argv[2] if len(sys.argv) > 2 else "success"
         ok = (result == "success")
-        _post({
+        delivered = _post({
             "event": "stop",
             "ok": ok,
             "service_result": result,
-        })
+        }, event="stop")
+        if delivered:
+            # A successful stop POST is what fires the incremental indexer in
+            # the web app — that is exactly the moment any stale failure
+            # marker stops being true.
+            _clear_marker()
         if ok:
             # Trigger classification of new envelopes. Best-effort; the
-            # endpoint short-circuits if nothing to classify.
-            _post({}, path="/ui/internal/classify-new")
+            # endpoint short-circuits if nothing to classify. Its failures are
+            # recorded in the marker with a distinct event so they're never
+            # confused with sync-hook (indexing) failures.
+            _post({}, path="/ui/internal/classify-new", event="classify-new")
     else:
         sys.stderr.write(f"unknown phase: {phase!r}\n")
         return 2

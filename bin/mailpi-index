@@ -19,8 +19,16 @@ Usage:
     mailpi-index --reconcile        # after indexing, drop rows whose .eml is gone
     mailpi-index --stats            # just print index stats and exit
     mailpi-index --prepass          # online identity/location pre-pass (safe while web runs)
+    mailpi-index --run-once         # ONE bounded incremental pass (watermark-gated,
+                                    # capped) — what mailpi-index.timer runs every 5 min
+    mailpi-index --repair           # poison-date repair + arrival_ts backfill + window
+                                    # index (batched, safe while web runs; run once after
+                                    # upgrading)
 
-Runs the incremental worker's shared driver with no watermark (full walk).
+The default (no flags) is an UNBOUNDED full walk with WAL-truncate checkpoints
+per batch — right for a manual rebuild, wrong for a timer. The timer must call
+--run-once: incremental, capped, no truncate checkpoints, and it records a
+last-run stats row (success or error) that `index_status` surfaces to agents.
 """
 import argparse
 import os
@@ -62,6 +70,12 @@ def main() -> int:
     ap.add_argument("--stats", action="store_true", help="Print index stats and exit.")
     ap.add_argument("--prepass", action="store_true",
                     help="Record stable ids + every on-disk copy; safe while the web app runs.")
+    ap.add_argument("--run-once", action="store_true",
+                    help="One bounded incremental pass (watermark-gated, capped) — "
+                         "the mode the mailpi-index.timer runs every 5 minutes.")
+    ap.add_argument("--repair", action="store_true",
+                    help="Poison-date repair + arrival_ts backfill + window index "
+                         "(batched, idempotent; run once after upgrading).")
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
     args = ap.parse_args()
 
@@ -77,6 +91,41 @@ def main() -> int:
         else:
             sys.stderr.write("error: FTS5 not available in this sqlite build — search disabled.\n")
         return 3
+
+    if args.repair:
+        t0 = time.time()
+
+        def _prog(n, path):
+            if not args.json and time.time() - last[0] >= 0.5:
+                sys.stderr.write(f"\r  repair {n:,} rows …")
+                sys.stderr.flush()
+                last[0] = time.time()
+
+        last = [t0]
+        res = search.repair_index(progress=_prog)
+        res["elapsed_s"] = round(time.time() - t0, 1)
+        if not args.json:
+            sys.stderr.write("\r" + " " * 60 + "\r")
+        if args.json:
+            print(_json.dumps(res))
+        else:
+            for k, v in res.items():
+                print(f"{k:<24} {v}")
+        return 0
+
+    if args.run_once:
+        # Timer mode: one bounded incremental pass, records its own last-run
+        # stats row (search.run_index_pass) that index_status surfaces.
+        started = time.time()
+        result = search.run_index_pass()
+        elapsed = round(time.time() - started, 1)
+        if args.json:
+            print(_json.dumps({**result, "elapsed_s": elapsed}))
+        else:
+            print(f"indexed {result.get('indexed', 0):,} messages across "
+                  f"{result.get('folders', 0)} folders in {elapsed}s"
+                  + (" (skipped)" if result.get("skipped") else ""))
+        return 0
 
     if args.stats:
         s = db.index_stats()

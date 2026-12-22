@@ -225,26 +225,31 @@ def _convert_legacy_key(conn, account, disk_folder, maildir_key, new_key) -> tup
 _UPSERT_SQL = """
 INSERT INTO messages(msg_key, rfc822_id, account, folder, disk_folder, maildir_key,
   path, from_text, to_text, subject, body, date_iso, date_ts, size_bytes, indexed_at,
-  mid, content_hash)
+  mid, content_hash, arrival_ts)
 VALUES(:msg_key,:rfc822_id,:account,:folder,:disk_folder,:maildir_key,
   :path,:from_text,:to_text,:subject,:body,:date_iso,:date_ts,:size_bytes,:indexed_at,
-  :mid,:content_hash)
+  :mid,:content_hash,:arrival_ts)
 ON CONFLICT(msg_key) DO UPDATE SET
   rfc822_id=excluded.rfc822_id, folder=excluded.folder,
   disk_folder=excluded.disk_folder, maildir_key=excluded.maildir_key,
   path=excluded.path, from_text=excluded.from_text, to_text=excluded.to_text,
   subject=excluded.subject, body=excluded.body, date_iso=excluded.date_iso,
   date_ts=excluded.date_ts, size_bytes=excluded.size_bytes, indexed_at=excluded.indexed_at,
-  mid=excluded.mid, content_hash=excluded.content_hash
+  mid=excluded.mid, content_hash=excluded.content_hash, arrival_ts=excluded.arrival_ts
 WHERE messages.account = excluded.account
 """
 
 
-def index_message(conn, account: str, disk_folder: str, maildir_key: str, path: Path) -> bool:
+def index_message(conn, account: str, disk_folder: str, maildir_key: str, path: Path,
+                  mtime: float | None = None) -> bool:
     """Parse one .eml and upsert its indexed row. Returns True on success.
 
-    Triggers propagate the change to messages_fts automatically. Robust to a
-    single malformed/oversized message (logs + returns False)."""
+    ``mtime`` is the file's delivery/download time (iter_messages already
+    stat()s every file — pass it through rather than stat()ing twice); it is
+    stored as ``arrival_ts``, the arrival clock window filters prefer over the
+    RFC Date: header. Triggers propagate the change to messages_fts
+    automatically. Robust to a single malformed/oversized message (logs +
+    returns False)."""
     try:
         raw = path.read_bytes()
         msg = maildir.parse_bytes(raw)
@@ -257,6 +262,11 @@ def index_message(conn, account: str, disk_folder: str, maildir_key: str, path: 
             key, _ = _convert_legacy_key(conn, account, disk_folder, maildir_key, key)
         mid, _ = _ensure_identity(conn, account, key, chash)
         _upsert_location(conn, account, disk_folder, maildir_key, mid, rel, chash)
+        if mtime is None:
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                mtime = None
         params = {
             "msg_key": key,
             "rfc822_id": fields["rfc822_id"],
@@ -275,6 +285,7 @@ def index_message(conn, account: str, disk_folder: str, maildir_key: str, path: 
             "indexed_at": int(time.time()),
             "mid": mid,
             "content_hash": chash,
+            "arrival_ts": int(mtime) if mtime else None,
         }
         conn.execute(_UPSERT_SQL, params)
         return True
@@ -341,6 +352,22 @@ def _index_folders(
                     since = float(db.get_setting_global(wm_key) or 0.0)
                 except (TypeError, ValueError):
                     since = 0.0
+                # Clock-step guard: the folder dir's mtime advances on every
+                # file create/rename. If it now sits BELOW the stored
+                # watermark, the wall clock jumped backwards after the last
+                # pass (RTC-less Pi + NTP step) and mail written during the
+                # step has mtimes the watermark filter would strand forever —
+                # silently breaking arrival windows. Rescan the folder from
+                # zero instead; upserts are idempotent and this is rare.
+                try:
+                    if since > 0 and folder_dir.stat().st_mtime < since - 1.0:
+                        log.warning(
+                            "index: %s/%s clock stepped backward (dir mtime below"
+                            " watermark) — full folder rescan", account, disk_folder,
+                        )
+                        since = 0.0
+                except OSError:
+                    pass
             entries = list(maildir.iter_messages(folder_dir, since_mtime=since))
             if since_watermark:
                 # Process oldest-first so a capped (max_files) run can advance
@@ -358,7 +385,7 @@ def _index_folders(
                 conn.execute("BEGIN")
                 for i, (maildir_key, path, mtime) in enumerate(entries):
                     try:
-                        ok = index_message(conn, account, disk_folder, maildir_key, path)
+                        ok = index_message(conn, account, disk_folder, maildir_key, path, mtime=mtime)
                     except sqlite3.OperationalError as exc:
                         # DB busy (e.g. a post-sync burst of other writers).
                         # Keep what's committed, stop this folder, and leave
@@ -446,10 +473,65 @@ def _index_folders(
     return {"indexed": indexed, "folders": folders, "skipped": False}
 
 
+INDEX_RUN_KEY = "index_last_run"  # settings key: JSON record of the latest incremental pass
+
+
+def _record_run(result: dict, started: float, error: str | None = None) -> None:
+    """Persist how the last incremental pass went. The sync hook only
+    *schedules* indexing via a fire-and-forget task, so without this a worker
+    crash is invisible — index_status (and the agent freshness gate) reads it."""
+    import json as _json
+
+    try:
+        rec = {
+            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "duration_s": round(time.time() - started, 2),
+            "indexed": int(result.get("indexed", 0)),
+            "folders": int(result.get("folders", 0)),
+            "skipped": bool(result.get("skipped")),
+            "error": error,
+        }
+        db.set_setting_global(INDEX_RUN_KEY, _json.dumps(rec))
+    except Exception:  # noqa: BLE001 — bookkeeping must never break indexing
+        log.warning("index: could not record run stats", exc_info=True)
+
+
+def run_index_pass(*, record: bool = True) -> dict:
+    """One bounded incremental pass over all real accounts (watermark-gated,
+    capped at SEARCH_INDEX_MAX_PER_RUN). Used by the post-sync worker in the
+    web app and by `bin/mailpi-index --run-once` (the timer backstop) — the
+    pass itself is process-agnostic; callers provide the mutual exclusion."""
+    started = time.time()
+    if not config.SEARCH_ENABLED:
+        result: dict = {"indexed": 0, "folders": 0, "skipped": True}
+        if record:
+            _record_run(result, started, error="search disabled")
+        return result
+    from . import accounts as accounts_mod
+
+    try:
+        names = accounts_mod.list_real_account_names()
+        result = _index_folders(
+            names,
+            since_watermark=True,
+            max_files=config.SEARCH_INDEX_MAX_PER_RUN,
+        )
+    except Exception as exc:
+        if record:
+            _record_run({"indexed": 0}, started, error=str(exc))
+        raise
+    if record:
+        _record_run(result, started)
+    if result.get("indexed"):
+        log.info("index pass: %d messages indexed", result["indexed"])
+    return result
+
+
 def run_index_worker() -> dict:
     """Bounded incremental index pass for all real accounts. Safe to call from
     a background thread on every successful mbsync. No-op if disabled or if a
-    previous run is still in flight."""
+    previous run is still in flight (in-process guard — external callers like
+    the systemd timer use the flock'd `--run-once` path instead)."""
     global _worker_running
     if not config.SEARCH_ENABLED:
         return {"indexed": 0, "skipped": True}
@@ -458,17 +540,7 @@ def run_index_worker() -> dict:
         return {"indexed": 0, "skipped": True}
     _worker_running = True
     try:
-        from . import accounts as accounts_mod
-
-        names = accounts_mod.list_real_account_names()
-        result = _index_folders(
-            names,
-            since_watermark=True,
-            max_files=config.SEARCH_INDEX_MAX_PER_RUN,
-        )
-        if result.get("indexed"):
-            log.info("index worker: %d messages indexed", result["indexed"])
-        return result
+        return run_index_pass()
     finally:
         _worker_running = False
 
@@ -653,6 +725,61 @@ _META_FIELDS = {"account", "folder", "after", "before", "since", "until"}
 _TOKEN_RE = re.compile(r'(\w+):"([^"]*)"|(\w+):(\S+)|"([^"]*)"|(\S+)')
 
 
+class QueryFilterError(ValueError):
+    """A structured filter value (date/window) is invalid.
+
+    Raised instead of silently dropping the token: an agent must be able to
+    trust that a search response honored every filter it sent — the observed
+    failure mode (2026-10-22) was an invalid/untranslatable filter silently
+    returning unfiltered newest-N, which read as "no new mail"."""
+
+
+_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+# 30m / 2h / 1d / 7d / 1h30m / 90s — at least one nonzero component.
+_RELATIVE_RE = re.compile(r"^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$")
+
+
+def _resolve_window_value(value: str, *, now: int, end: bool = False) -> int | None:
+    """Resolve one window bound to epoch seconds against a single captured
+    ``now`` (so every bound in one query shares the same clock reading).
+
+    Two forms:
+      * ``YYYY-MM-DD`` — start of day UTC; an exclusive ``before:/until:``
+        bound (``end=True``) extends to end-of-day.
+      * a relative span — ``30m`` ``2h`` ``1d`` ``1h30m`` ``90s`` — resolved
+        to ``now - span``. ``end`` is deliberately ignored here: ``before:1h``
+        means ``now - 1h``, not ``now - 1h + 1 day``.
+
+    Returns None only for an empty value (caller skips the token); raises
+    QueryFilterError for anything else unparseable — never a silent drop."""
+    v = (value or "").strip()
+    if not v:
+        return None
+    m = _DATE_RE.match(v)
+    if m:
+        import datetime as _dt
+
+        try:
+            d = _dt.datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                             tzinfo=_dt.timezone.utc)
+        except ValueError:
+            raise QueryFilterError(f"invalid date: {value!r}") from None
+        ts = int(d.timestamp())
+        if end:
+            ts += 86400
+        return ts
+    m = _RELATIVE_RE.match(v)
+    if m:
+        days, hours, mins, secs = (int(g or 0) for g in m.groups())
+        delta = days * 86400 + hours * 3600 + mins * 60 + secs
+        if delta <= 0:
+            raise QueryFilterError(f"invalid relative window: {value!r}")
+        return now - delta
+    raise QueryFilterError(
+        f"unsupported date/window value: {value!r} (use YYYY-MM-DD or a span like 30m/2h/1d)"
+    )
+
+
 def _fts_quote(term: str) -> str:
     """Quote a bare term for FTS5, honoring a trailing ``*`` prefix search."""
     prefix = ""
@@ -664,30 +791,20 @@ def _fts_quote(term: str) -> str:
     return f'"{t}"{prefix}'
 
 
-def _date_to_ts(value: str, *, end: bool = False) -> int | None:
-    """YYYY-MM-DD → epoch seconds (start-of-day, or +1 day for exclusive end)."""
-    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", value.strip())
-    if not m:
-        return None
-    import datetime as _dt
-
-    try:
-        d = _dt.datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)),
-                         tzinfo=_dt.timezone.utc)
-    except ValueError:
-        return None
-    if end:
-        d = d + _dt.timedelta(days=1)
-    return int(d.timestamp())
-
-
-def parse_query(raw: str) -> tuple[str, dict]:
+def parse_query(raw: str, *, now: int | None = None) -> tuple[str, dict]:
     """Split a raw query into an FTS5 MATCH expression + structured filters.
 
     Grammar (mirrors himalaya.translate_query's colon style so agents get a
     familiar surface): ``from:`` ``to:`` ``subject:`` ``body:`` → FTS column
     scope; ``account:`` ``folder:`` ``after:``/``since:`` ``before:``/``until:``
-    → SQL filters; everything else → free-text MATCH across all columns."""
+    → SQL filters (``YYYY-MM-DD`` or a relative span like ``30m``/``2h``/``1d``);
+    everything else → free-text MATCH across all columns.
+
+    Invalid filter values raise QueryFilterError — filters never silently
+    vanish. Relative bounds resolve against one ``now`` for the whole query."""
+    if now is None:
+        now = int(time.time())
+    now = int(now)
     filters: dict = {"account": None, "folder": None, "after_ts": None, "before_ts": None}
     fts_parts: list[str] = []
     for m in _TOKEN_RE.finditer(raw or ""):
@@ -713,9 +830,9 @@ def parse_query(raw: str) -> tuple[str, dict]:
             elif field == "folder":
                 filters["folder"] = value
             elif field in ("after", "since"):
-                filters["after_ts"] = _date_to_ts(value)
+                filters["after_ts"] = _resolve_window_value(value, now=now)
             elif field in ("before", "until"):
-                filters["before_ts"] = _date_to_ts(value, end=True)
+                filters["before_ts"] = _resolve_window_value(value, now=now, end=True)
             continue
         if field in _FTS_FIELDS:
             col = _FTS_FIELDS[field]
@@ -732,11 +849,19 @@ def parse_query(raw: str) -> tuple[str, dict]:
 
 
 def _hit_view(row: dict) -> dict:
+    from . import indexmail  # lazy — no import cycle (indexmail never imports search)
+
     return {
         "account": row.get("account"),
         "folder": row.get("folder"),
         "disk_folder": row.get("disk_folder"),
         "maildir_key": row.get("maildir_key"),
+        # Durable public id (survives index rebuilds) — pass to
+        # read_message_by_mid / GET /api/messages/by-mid/{mid}.
+        "mid": row.get("mid"),
+        # IMAP UID from the maildir filename, for flag/move on maildir-backed
+        # accounts — so a search → mutate round-trip needs no re-listing.
+        "uid": indexmail.uid_from_maildir_key(row.get("maildir_key")),
         "rfc822_id": row.get("rfc822_id"),
         "path": row.get("path"),
         "from": row.get("from_text") or "",
@@ -744,6 +869,9 @@ def _hit_view(row: dict) -> dict:
         "subject": row.get("subject") or "",
         "date": row.get("date_iso") or "",
         "date_ts": row.get("date_ts"),
+        # Local delivery/download time (mbsync preserves mtime). Window
+        # filters compare this first, falling back to date_ts.
+        "arrival_ts": row.get("arrival_ts"),
         "snippet": row.get("snippet") or "",
         "rank": row.get("rank"),
     }
@@ -758,24 +886,52 @@ def search_messages(
     before: str | None = None,
     limit: int = 25,
     offset: int = 0,
+    now: int | None = None,
 ) -> dict:
     """Full-text search across the whole local index. Returns
-    ``{query, total, limit, offset, hits: [...]}``.
+    ``{query, total, limit, offset, filters_applied, hits: [...]}``.
 
     ``account``/``folder``/``after``/``before`` kwargs override any inline
-    filters of the same name in the query string."""
-    match, filters = parse_query(query or "")
+    filters of the same name in the query string. ``after``/``before`` accept
+    ``YYYY-MM-DD`` or a relative span (``30m``/``2h``/``1d``); relative bounds
+    resolve against a single ``now`` (pass ``now`` to pin it, e.g. in tests).
+
+    ``filters_applied`` reports the effective epoch bounds actually used —
+    including bounds the caller only implied — so a caller can verify the
+    window was honored instead of assuming. When only a lower bound is given,
+    an implicit upper bound of ``now + 300`` is applied (small slack for
+    sender clock skew), completing the double-bounded window that keeps
+    far-future poison rows out of results."""
+    if now is None:
+        now = int(time.time())
+    now = int(now)
+    match, filters = parse_query(query or "", now=now)
     if account:
         filters["account"] = account
     if folder:
         filters["folder"] = folder
     if after:
-        filters["after_ts"] = _date_to_ts(after)
+        filters["after_ts"] = _resolve_window_value(after, now=now)
     if before:
-        filters["before_ts"] = _date_to_ts(before, end=True)
+        filters["before_ts"] = _resolve_window_value(before, now=now, end=True)
+    if filters["after_ts"] is not None and filters["before_ts"] is None:
+        filters["before_ts"] = now + 300  # implicit upper bound: double-bound the window
+
+    applied = {
+        "account": filters["account"],
+        "folder": filters["folder"],
+        "after_ts": filters["after_ts"],
+        "before_ts": filters["before_ts"],
+        "now_ts": now,
+        # Window bounds compare arrival (mbsync delivery mtime) first and fall
+        # back to the RFC Date: timestamp for rows indexed before arrival_ts
+        # existed — see db._AFTER_SQL.
+        "basis": "arrival_ts_else_date_ts",
+    }
 
     if not db.search_index_available():
         return {"query": query, "total": 0, "limit": limit, "offset": offset,
+                "filters_applied": applied,
                 "hits": [], "error": "search index unavailable (FTS5 missing)"}
 
     if match:
@@ -796,6 +952,7 @@ def search_messages(
         "total": total,
         "limit": limit,
         "offset": offset,
+        "filters_applied": applied,
         "hits": [_hit_view(r) for r in rows],
     }
 
@@ -857,3 +1014,89 @@ def read_hit(
     except OSError:
         return None
     return himalaya._parse_message(raw, rfc822_id or str(resolved))
+
+
+def read_by_mid(mid: str) -> dict | None:
+    """Render a message by its durable public id (``message_ids.mid``, e.g.
+    ``m_k4x…`` — the ``mid`` carried on every search hit).
+
+    This is the reliable search→read round-trip: the mid survives index
+    rebuilds, and every recorded on-disk copy is tried newest-seen first, so a
+    moved/pruned copy doesn't blind us while another (e.g. [Gmail]/All Mail)
+    survives. Returns the same dict shape as ``himalaya.read_message`` (id
+    reported as the mid), or None if no copy resolves."""
+    from . import himalaya
+
+    for loc in db.locations_for_mid(mid):
+        resolved = _resolve_path(loc["path"], loc["account"], loc["disk_folder"],
+                                 loc["maildir_key"])
+        if resolved is None:
+            continue
+        try:
+            raw = resolved.read_bytes().decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        return himalaya._parse_message(raw, mid)
+    return None
+
+
+def repair_index(*, batch: int = 2000, progress=None) -> dict:
+    """One-time index repairs, safe to run while the web app is up: batched
+    id-range writes, never touches FTS-indexed columns (so no re-indexing),
+    idempotent and resumable. Run via `bin/mailpi-index --repair`:
+
+      * NULL out poison ``date_ts``/``date_iso`` rows (<= 0 or > now+2d — the
+        same clamp extract_index_fields applies to new rows; the year-2611
+        rows that broke agent window filters);
+      * backfill ``arrival_ts`` from each row's .eml mtime where still NULL;
+      * CREATE INDEX idx_messages_arrival_ts — deliberately not built in
+        db.migrate() (60s deploy health timeout on a big DB).
+    """
+    db.migrate()
+    st = {"dates_repaired": 0, "arrival_backfilled": 0, "arrival_missing_file": 0,
+          "rows_scanned": 0}
+    future = int(time.time()) + 172800
+    with db.get_conn() as conn:
+        top = conn.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0]
+    for lo in range(0, top + 1, batch):
+        hi = lo + batch
+        with db.get_conn() as conn:
+            cur = conn.execute(
+                "UPDATE messages SET date_ts=NULL, date_iso=NULL"
+                " WHERE id >= ? AND id < ? AND date_ts IS NOT NULL"
+                " AND (date_ts <= 0 OR date_ts > ?)",
+                (lo, hi, future),
+            )
+            st["dates_repaired"] += cur.rowcount or 0
+        # arrival backfill: stat() each unbackfilled row's .eml if it still
+        # resolves; a missing file keeps NULL (window filters fall back to
+        # date_ts for that row).
+        with db.get_conn() as conn:
+            rows = conn.execute(
+                "SELECT id, path FROM messages WHERE arrival_ts IS NULL"
+                " AND id >= ? AND id < ?",
+                (lo, hi),
+            ).fetchall()
+        updates: list[tuple[int, int]] = []
+        for r in rows:
+            st["rows_scanned"] += 1
+            p = maildir.abs_path(r["path"])
+            if p is None:
+                st["arrival_missing_file"] += 1
+                continue
+            try:
+                updates.append((int(p.stat().st_mtime), r["id"]))
+            except OSError:
+                st["arrival_missing_file"] += 1
+                continue
+            if progress is not None and st["rows_scanned"] % 500 == 0:
+                progress(st["rows_scanned"], p)
+        if updates:
+            with db.get_conn() as conn:
+                conn.executemany("UPDATE messages SET arrival_ts=? WHERE id=?", updates)
+                st["arrival_backfilled"] += len(updates)
+    with db.get_conn() as conn:
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_arrival_ts ON messages(arrival_ts)"
+        )
+    return st

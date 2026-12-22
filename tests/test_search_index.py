@@ -134,13 +134,58 @@ def test_account_filter_applied(fresh_db, tmp_path):
 
 
 def test_date_filter_applied(fresh_db, tmp_path):
+    """Window bounds compare arrival_ts first and fall back to date_ts for
+    legacy rows (indexed before arrival_ts existed)."""
     old = _mk(body="datefilter-term", msgid="<o@x>", date="Wed, 01 Jan 2025 10:00:00 +0000")
     p = _write_eml(tmp_path / "INBOX" / "cur", "1.a:2,S", old)
     conn = fresh_db.connect()
     search.index_message(conn, "Work", "INBOX", "1.a", p)
     conn.close()
+    # Freshly indexed → arrival_ts = file mtime = now → inside a 2026 window.
+    assert search.search_messages("datefilter-term", after="2026-01-01")["total"] == 1
+    # Simulate a legacy row (pre-arrival_ts index): bounds fall back to date_ts
+    # (2025 Date header) → excluded from a 2026 window, included in 2025.
+    conn = fresh_db.connect()
+    conn.execute("UPDATE messages SET arrival_ts = NULL")
+    conn.commit()
+    conn.close()
     assert search.search_messages("datefilter-term", after="2026-01-01")["total"] == 0
     assert search.search_messages("datefilter-term", before="2026-01-01")["total"] == 1
+
+
+def test_arrival_window_uses_file_mtime_not_date_header(fresh_db, tmp_path):
+    """The mbsync boundary case (SKILL.md 2026-10-18): a message whose RFC
+    Date: is outside the window but which *arrived* inside it must be found
+    by an arrival-based window — and the reverse must be excluded."""
+    import os
+
+    now = int(search.time.time())
+    # Date header says 2024; file mtime is now → arrived now.
+    m_old_date = _mk(body="boundary-term", msgid="<b1@x>",
+                     date="Wed, 01 Jan 2024 10:00:00 +0000")
+    p = _write_eml(tmp_path / "INBOX" / "cur", "1.a:2,S", m_old_date)
+    os.utime(p, (now, now))
+    # Date header says now; file mtime backdated to 2024 (imported old mail).
+    m_new_date = _mk(body="boundary-term", msgid="<b2@x>",
+                     date=search.time.strftime("%a, %d %b %Y %H:%M:%S +0000",
+                                               search.time.gmtime(now)))
+    p2 = _write_eml(tmp_path / "INBOX" / "cur", "2.a:2,S", m_new_date)
+    os.utime(p2, (1_700_000_000, 1_700_000_000))
+
+    conn = fresh_db.connect()
+    assert search.index_message(conn, "Work", "INBOX", "1.a", p)
+    assert search.index_message(conn, "Work", "INBOX", "2.a", p2)
+    rows = {r["rfc822_id"]: r["arrival_ts"] for r in conn.execute(
+        "SELECT rfc822_id, arrival_ts FROM messages").fetchall()}
+    conn.close()
+    assert rows["<b1@x>"] and abs(rows["<b1@x>"] - now) < 5
+    assert rows["<b2@x>"] == 1_700_000_000
+
+    res = search.search_messages("boundary-term since:1h")
+    assert res["filters_applied"]["basis"] == "arrival_ts_else_date_ts"
+    assert res["total"] == 1  # only b1 arrived inside the window
+    mids = {h["rfc822_id"] for h in res["hits"]}
+    assert mids == {"<b1@x>"}
 
 
 def test_filter_only_query_lists_newest_first(fresh_db, tmp_path):

@@ -15,6 +15,7 @@ Exit codes: 0 = all good, 1 = at least one FAIL (script-friendly).
 import argparse
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -129,7 +130,8 @@ def main() -> int:
         else:
             _check("web_bind", WARN, "repo unit may not bind loopback — check ExecStart")
     installed = Path.home() / ".config" / "systemd" / "user"
-    for svc in ("mailpi-web.service", "mbsync.service", "mailpi-prune.service"):
+    for svc in ("mailpi-web.service", "mbsync.service", "mailpi-prune.service",
+                "mailpi-maintenance.service", "mailpi-index.service"):
         repo_u = _REPO / "systemd" / svc
         inst_u = installed / svc
         if repo_u.exists() and not inst_u.exists():
@@ -140,6 +142,35 @@ def main() -> int:
                    "installed unit differs from repo copy — re-copy + daemon-reload")
         elif repo_u.exists():
             _check(f"unit_installed:{svc}", OK)
+    for timer in ("mailpi-index.timer",):
+        repo_t = _REPO / "systemd" / timer
+        inst_t = installed / timer
+        if repo_t.exists() and not inst_t.exists():
+            _check(f"timer_installed:{timer}", WARN,
+                   "not installed — copy + daemon-reload + systemctl --user enable --now " + timer)
+        elif repo_t.exists() and inst_t.exists() and repo_t.read_text() != inst_t.read_text():
+            _check(f"timer_installed:{timer}", WARN,
+                   "installed timer differs from repo copy — re-copy + daemon-reload")
+        elif repo_t.exists():
+            active = subprocess.run(
+                ["systemctl", "--user", "is-active", timer],
+                capture_output=True, text=True,
+            ).stdout.strip()
+            _check(f"timer_active:{timer}", OK if active == "active" else WARN,
+                   f"systemctl --user is-active → {active or 'unknown'}")
+
+    # --- index freshness / sync-hook delivery --------------------------------
+    marker = config.DATA_DIR / "sync-hook-last-error"
+    if marker.exists():
+        try:
+            rec = json.loads(marker.read_text())
+            _check("sync_hook_delivery", WARN,
+                   f"hook POST failed at {rec.get('at', '?')} ({rec.get('event', '?')}): "
+                   f"{str(rec.get('error', ''))[:120]} — indexing/classify may be stale")
+        except ValueError:
+            _check("sync_hook_delivery", WARN, "unreadable sync-hook-last-error marker present")
+    else:
+        _check("sync_hook_delivery", OK)
 
     bootstrap = config.DATA_DIR / "bootstrap-token"
     if bootstrap.exists():

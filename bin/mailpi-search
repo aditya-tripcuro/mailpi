@@ -52,8 +52,8 @@ def main() -> int:
     ap.add_argument("query", nargs="+", help="Query terms + filters (see --help).")
     ap.add_argument("--account", help="Restrict to an account.")
     ap.add_argument("--folder", help="Restrict to a folder.")
-    ap.add_argument("--after", help="On/after YYYY-MM-DD.")
-    ap.add_argument("--before", help="Before YYYY-MM-DD.")
+    ap.add_argument("--after", help="On/after YYYY-MM-DD or a span (30m/2h/1d).")
+    ap.add_argument("--before", help="Before YYYY-MM-DD or a span.")
     ap.add_argument("--limit", type=int, default=25)
     ap.add_argument("--offset", type=int, default=0)
     ap.add_argument("--json", action="store_true", help="Emit raw JSON.")
@@ -62,12 +62,16 @@ def main() -> int:
     from mailpi import db, search
 
     db.migrate()
-    res = search.search_messages(
-        " ".join(args.query),
-        account=args.account, folder=args.folder,
-        after=args.after, before=args.before,
-        limit=args.limit, offset=args.offset,
-    )
+    try:
+        res = search.search_messages(
+            " ".join(args.query),
+            account=args.account, folder=args.folder,
+            after=args.after, before=args.before,
+            limit=args.limit, offset=args.offset,
+        )
+    except search.QueryFilterError as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 2
     if args.json:
         print(json.dumps(res, indent=2, default=str))
         return 0

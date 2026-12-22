@@ -6,7 +6,7 @@ import urllib.parse
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 
 logging.basicConfig(
     level=logging.INFO,
@@ -468,3 +468,15 @@ def api_health(request: Request):
         }
     )
     return base
+
+
+@app.get("/api/index-status")
+def api_index_status(_token: dict = Depends(auth.bearer_required("read"))):
+    """Search-index freshness for agents: per-account watermark lag, newest
+    indexed_at vs newest INBOX file mtime, the last incremental-index run
+    record (success or error — the sync hook only *schedules* indexing), and
+    any recorded sync-hook delivery failure. The freshness gate agents check
+    before trusting a windowed search result."""
+    from . import maintenance as _maintenance
+
+    return _maintenance.index_status()

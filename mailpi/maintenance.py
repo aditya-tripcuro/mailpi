@@ -460,3 +460,136 @@ def run_all(vacuum: bool = False) -> dict:
         summary["vacuum"] = _resilient(lambda: vacuum_now(force=False), "vacuum")
     summary["finished_at"] = _now_iso()
     return summary
+
+
+# ---------------------------------------------------------------------------
+# Index freshness (agent trust surface). The sync hook only *schedules* the
+# incremental indexer after a successful sync, so "is the index current?"
+# needs its own observable answer: per-account watermark/newest-file lag, the
+# last incremental-run record (success OR error — a crashed worker used to be
+# invisible), and any sync-hook delivery failures. Expensive scans (INBOX
+# directory mtimes) are cached briefly so an agent polling every minute costs
+# one scandir per account per TTL, not per call.
+# ---------------------------------------------------------------------------
+
+INDEX_STATUS_CACHE_KEY = "index_status_cache"
+INDEX_STATUS_CACHE_TTL_S = 60
+
+
+def _sync_hook_last_error() -> dict | None:
+    """Contents of DATA_DIR/sync-hook-last-error, written by bin/mailpi-sync-hook
+    on a failed/undeliverable hook POST and cleared on the next success."""
+    p = config.DATA_DIR / "sync-hook-last-error"
+    try:
+        raw = p.read_text()
+    except OSError:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return {"error": raw[:500]}
+
+
+def _inbox_stats(account: str, *, newer_than: float = 0.0) -> dict:
+    """One scandir over <account>/INBOX/{cur,new}: newest file mtime and how
+    many files are newer than ``newer_than`` (a cheap unindexed estimate).
+    INBOX-scoped by design — a full-store walk is ~10^5 files here."""
+    newest = 0.0
+    recent = 0
+    for sub in ("cur", "new"):
+        d = maildir.MAILDIR_ROOT / account / "INBOX" / sub
+        if not d.is_dir():
+            continue
+        try:
+            for e in os.scandir(d):
+                if not e.is_file():
+                    continue
+                mt = e.stat().st_mtime
+                if mt > newest:
+                    newest = mt
+                if mt > newer_than:
+                    recent += 1
+        except OSError:
+            continue
+    return {"newest_mtime": int(newest) if newest else None, "newer_than": recent}
+
+
+def index_status(*, refresh: bool = False) -> dict:
+    """Search-index freshness report for agents (MCP `index_status` tool and
+    GET /api/index-status). Counts and estimates are labeled as such: an
+    exact unindexed count would require walking every folder, which this
+    deliberately does not do on a busy store."""
+    import json as _json
+
+    now = int(time.time())
+    if not refresh:
+        try:
+            with db.get_conn() as conn:
+                raw = db.get_setting(conn, INDEX_STATUS_CACHE_KEY)
+            if raw:
+                cached = _json.loads(raw)
+                if now - int(cached.get("computed_at", 0)) < INDEX_STATUS_CACHE_TTL_S:
+                    cached["cached"] = True
+                    return cached
+        except (ValueError, TypeError, KeyError):
+            pass
+
+    from . import accounts as accounts_mod
+    from . import search as search_mod
+
+    run_raw = None
+    try:
+        with db.get_conn() as conn:
+            run_raw = db.get_setting(conn, search_mod.INDEX_RUN_KEY)
+    except (ValueError, TypeError):
+        pass
+    try:
+        last_run = _json.loads(run_raw) if run_raw else None
+    except ValueError:
+        last_run = None
+
+    # Watermark of the most recent incremental pass across all folders, as
+    # "files newer than this may be unindexed" reference for the estimate.
+    newest_wm = 0.0
+    with db.get_conn() as conn:
+        for row in conn.execute(
+            "SELECT key, value FROM settings WHERE key LIKE 'search_scan_ts:%'"
+        ).fetchall():
+            try:
+                newest_wm = max(newest_wm, float(row["value"] or 0.0))
+            except (TypeError, ValueError):
+                continue
+
+    per_account = []
+    for name in accounts_mod.list_real_account_names():
+        stats = _inbox_stats(name, newer_than=newest_wm)
+        with db.get_conn() as conn:
+            newest_indexed = conn.execute(
+                "SELECT MAX(indexed_at) FROM messages WHERE account=?", (name,)
+            ).fetchone()[0]
+        acct = accounts_mod.get_account(name) or {}
+        per_account.append({
+            "name": name,
+            "status": acct.get("status"),
+            "last_synced_at": acct.get("last_synced_at"),
+            # estimate: INBOX files with mtime above the newest index
+            # watermark (not an exact unindexed count — flag moves and
+            # re-saves bump mtimes too)
+            "inbox_unindexed_estimate": stats["newer_than"],
+            "inbox_newest_file_ts": stats["newest_mtime"],
+            "newest_indexed_at": newest_indexed,
+        })
+
+    report = {
+        "computed_at": now,
+        "index_rows": db.index_stats()["rows"],
+        "last_index_run": last_run,
+        "sync_hook_last_error": _sync_hook_last_error(),
+        "accounts": per_account,
+    }
+    try:
+        with db.get_conn() as conn:
+            db.set_setting(conn, INDEX_STATUS_CACHE_KEY, _json.dumps(report))
+    except Exception:  # noqa: BLE001 — cache is best-effort
+        pass
+    return report

@@ -1,0 +1,222 @@
+"""Durable-id roundtrip (search hit → read_by_mid) and repair tests.
+
+The agent contract under test: a hit's `mid` reliably reopens the message
+across index rebuilds and folder moves, and `repair_index` neutralizes poison
+dates + backfills arrival_ts without touching FTS-indexed columns.
+
+fresh_db points maildir.MAILDIR_ROOT at tmp_path/"Mail" — every path here is
+written under that root so stored relative paths resolve like production."""
+from email.message import EmailMessage
+
+import pytest
+
+from mailpi import db, search
+
+
+def _write_eml(dir_path, name, msg):
+    dir_path.mkdir(parents=True, exist_ok=True)
+    p = dir_path / name
+    p.write_bytes(msg.as_bytes())
+    return p
+
+
+def _mk(subject="Hi", frm="Amazon <a@amazon.com>", to="me@x.com",
+        body="hello world", msgid="<m1@x>", date="Sat, 02 May 2026 10:00:00 +0000"):
+    m = EmailMessage()
+    m["Subject"] = subject
+    m["From"] = frm
+    m["To"] = to
+    if msgid:
+        m["Message-ID"] = msgid
+    m["Date"] = date
+    m.set_content(body)
+    return m
+
+
+def _root(tmp_path):
+    return tmp_path / "Mail"
+
+
+def test_hit_carries_mid_uid_arrival_and_filters_applied(fresh_db, tmp_path):
+    p = _write_eml(_root(tmp_path) / "Work" / "INBOX" / "cur",
+                   "1690000000.abc,U=42:2,S",
+                   _mk(subject="Your invoice", body="unique-mid-term",
+                       msgid="<mid1@x>"))
+    conn = fresh_db.connect()
+    assert search.index_message(conn, "Work", "INBOX", "1690000000.abc,U=42", p)
+    conn.close()
+
+    res = search.search_messages("unique-mid-term")
+    assert res["total"] == 1
+    hit = res["hits"][0]
+    assert hit["mid"] and hit["mid"].startswith("m_")
+    assert hit["uid"] == "42"
+    assert hit["rfc822_id"] == "<mid1@x>"
+    assert hit["arrival_ts"] is not None
+    fa = res["filters_applied"]
+    assert fa["after_ts"] is None and fa["before_ts"] is None
+    assert fa["now_ts"] > 0 and fa["basis"] == "arrival_ts_else_date_ts"
+
+
+def test_search_read_roundtrip_survives_new_to_cur_move(fresh_db, tmp_path):
+    """The maildir new/ → cur/ move changes the file path; the mid must not
+    care. This is the exact failure mode that made search → read unreliable
+    before durable ids (SKILL.md pitfall, old search_messages docstring)."""
+    p = _write_eml(_root(tmp_path) / "Work" / "INBOX" / "new", "1690000001.def,U=43",
+                   _mk(subject="Move me", body="move-roundtrip-term",
+                       msgid="<mv@x>"))
+    conn = fresh_db.connect()
+    assert search.index_message(conn, "Work", "INBOX", "1690000001.def,U=43", p)
+    conn.close()
+    hit = search.search_messages("move-roundtrip-term")["hits"][0]
+    mid = hit["mid"]
+
+    msg = search.read_by_mid(mid)
+    assert msg is not None
+    assert msg["id"] == mid
+    assert "Move me" in (msg.get("subject") or "")
+
+    # Move the file (mbsync flag rename: new/ → cur/ + :2,S suffix)
+    dest = _root(tmp_path) / "Work" / "INBOX" / "cur" / "1690000001.def,U=43:2,S"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    p.rename(dest)
+    # The hit's stored path is stale but read_by_mid must still resolve.
+    msg2 = search.read_by_mid(mid)
+    assert msg2 is not None and "Move me" in (msg2.get("subject") or "")
+
+
+def test_read_by_mid_falls_back_to_older_location(fresh_db, tmp_path):
+    """The real Gmail scenario (SKILL.md: one message filed into INBOX *and*
+    [Gmail]/All Mail): when the newest-seen copy is pruned off disk, the
+    surviving older copy still resolves the same durable mid."""
+    body = _mk(subject="Survivor", body="fallback-term", msgid="<x@y>")
+    inbox = _write_eml(_root(tmp_path) / "Work" / "INBOX" / "cur", "a,U=1:2,S", body)
+    allmail = _write_eml(_root(tmp_path) / "Work" / "[Gmail].All Mail" / "cur",
+                         "b,U=2:2,S", body)
+    conn = fresh_db.connect()
+    assert search.index_message(conn, "Work", "INBOX", "a,U=1", inbox)
+    assert search.index_message(conn, "Work", "[Gmail].All Mail", "b,U=2", allmail)
+    conn.close()
+    hit = search.search_messages("fallback-term")["hits"][0]
+    mid = hit["mid"]
+
+    # Both copies resolve while both exist.
+    assert search.read_by_mid(mid) is not None
+    # Prune removes the INBOX copy off disk (locations sweep only runs in
+    # prepass, so the stale location row lingers — newest-seen).
+    inbox.unlink()
+    # read_by_mid must walk past the dead newest copy to the survivor.
+    msg = search.read_by_mid(mid)
+    assert msg is not None and "Survivor" in (msg.get("subject") or "")
+
+
+def test_repair_index_nulls_poison_dates_and_backfills_arrival(fresh_db, tmp_path):
+    good = _write_eml(_root(tmp_path) / "Work" / "INBOX" / "cur", "1.g:2,S",
+                      _mk(body="repair-good-term", msgid="<g@x>"))
+    poison = _write_eml(_root(tmp_path) / "Work" / "INBOX" / "cur", "2.p:2,S",
+                        _mk(body="repair-poison-term", msgid="<p@x>",
+                            date="Sat, 02 May 2026 10:00:00 +0000"))
+    conn = fresh_db.connect()
+    assert search.index_message(conn, "Work", "INBOX", "1.g", good)
+    assert search.index_message(conn, "Work", "INBOX", "2.p", poison)
+    # Inject the legacy poison the ingest guard now prevents.
+    conn.execute("UPDATE messages SET date_ts=20250921130, date_iso='2611-09-23'"
+                 " WHERE rfc822_id='<p@x>'")
+    # And simulate pre-arrival rows.
+    conn.execute("UPDATE messages SET arrival_ts=NULL")
+    conn.commit()
+    conn.close()
+
+    st = search.repair_index()
+    assert st["dates_repaired"] == 1
+    assert st["arrival_backfilled"] == 2
+
+    conn = fresh_db.connect()
+    rows = {r["rfc822_id"]: r for r in conn.execute(
+        "SELECT rfc822_id, date_ts, arrival_ts FROM messages").fetchall()}
+    idx = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='index'"
+        " AND name='idx_messages_arrival_ts'").fetchone()
+    conn.close()
+    assert rows["<p@x>"]["date_ts"] is None          # poison neutralized
+    assert rows["<g@x>"]["date_ts"] is not None      # good row untouched
+    assert all(r["arrival_ts"] for r in rows.values())
+    assert idx is not None
+
+    # Poison rows can no longer inflate a windowed search: the row arrived now
+    # (fresh mtime), so it is in-window via arrival despite the NULLed date.
+    res = search.search_messages("repair-poison-term since:1d")
+    assert res["total"] == 1
+
+
+def test_search_never_returns_far_future_rows(fresh_db, tmp_path):
+    """Double-bound: even without repair, a poison row must not inflate
+    windowed results (implicit upper bound = now + 300)."""
+    poison = _write_eml(_root(tmp_path) / "Work" / "INBOX" / "cur", "1.p:2,S",
+                        _mk(body="poison-window-term", msgid="<pw@x>",
+                            date="Sat, 02 May 2611 10:00:00 +0000"))
+    conn = fresh_db.connect()
+    assert search.index_message(conn, "Work", "INBOX", "1.p", poison)
+    # The ingest guard already NULLs the future Date; force arrival into the
+    # far future to simulate the poison class end-to-end.
+    conn.execute("UPDATE messages SET arrival_ts=20250921130")
+    conn.commit()
+    conn.close()
+    res = search.search_messages("poison-window-term since:1d")
+    assert res["total"] == 0
+    assert res["filters_applied"]["before_ts"] <= int(search.time.time()) + 300
+
+
+def test_index_run_stats_recorded(fresh_db, tmp_path, monkeypatch):
+    """run_index_pass persists a last-run record (success or error) — the sync
+    hook only *schedules* indexing, so a crashed worker must be visible."""
+    import json as _json
+
+    monkeypatch.setattr("mailpi.accounts.list_real_account_names", lambda: [])
+    res = search.run_index_pass()
+    assert res["indexed"] == 0
+    with fresh_db.get_conn() as conn:
+        raw = fresh_db.get_setting(conn, search.INDEX_RUN_KEY)
+    rec = _json.loads(raw)
+    assert rec["indexed"] == 0 and rec["error"] is None and rec["at"]
+
+    monkeypatch.setattr("mailpi.accounts.list_real_account_names",
+                        lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError):
+        search.run_index_pass()
+    with fresh_db.get_conn() as conn:
+        raw = fresh_db.get_setting(conn, search.INDEX_RUN_KEY)
+    rec = _json.loads(raw)
+    assert rec["error"] and "boom" in rec["error"]
+
+
+def test_maintenance_index_status_shape(fresh_db, tmp_path, monkeypatch):
+    """index_status reports the freshness gate agents check before trusting
+    windowed searches; expensive scans are cached with an age marker."""
+    from mailpi import config as config_mod
+    from mailpi import maintenance
+
+    p = _write_eml(_root(tmp_path) / "Acct" / "INBOX" / "cur", "1.a:2,S",
+                   _mk(subject="S", body="status-term", msgid="<s@x>"))
+    conn = fresh_db.connect()
+    assert search.index_message(conn, "Acct", "INBOX", "1.a", p)
+    conn.close()
+    monkeypatch.setattr("mailpi.accounts.list_real_account_names", lambda: ["Acct"])
+
+    rep = maintenance.index_status(refresh=True)
+    acct = next(a for a in rep["accounts"] if a["name"] == "Acct")
+    assert acct["newest_indexed_at"] is not None
+    assert acct["inbox_newest_file_ts"] is not None
+    assert rep["sync_hook_last_error"] is None
+    assert rep["last_index_run"] is None
+
+    # A hook failure marker shows up.
+    mp = config_mod.DATA_DIR / "sync-hook-last-error"
+    mp.parent.mkdir(parents=True, exist_ok=True)
+    mp.write_text('{"at": "2026-12-22T00:00:00Z", "event": "stop", "error": "conn refused"}')
+    rep2 = maintenance.index_status(refresh=True)
+    assert rep2["sync_hook_last_error"]["event"] == "stop"
+
+    # Cache: second read within TTL is served from cache and flagged.
+    rep3 = maintenance.index_status()
+    assert rep3.get("cached") is True
