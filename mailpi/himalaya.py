@@ -214,9 +214,9 @@ _COLON_SPLIT_RE = re.compile(r"^(\w+):(.+)$")
 # draw the line in the same place.
 _PROSE_TOKEN_RE = re.compile(
     r"^(?:(?:re|fwd|fw|aw|sv):.*"          # reply prefixes (Re: Fwd: ...)
-    r"|\d{1,2}:\d{2}(?::\d{2})?$"         # clock times (14:30, 09:15:40)
+    r"|\d{1,2}:\d{2}(?::\d{2})?\Z"       # clock times (14:30, 09:15:40)
     r"|[a-z][a-z0-9+.-]*://.*"             # URLs (https://...)
-    r").*",
+    r")",
     re.IGNORECASE,
 )
 # Known agent filter names (superset of himalaya's own) — a `name:value`
@@ -295,10 +295,16 @@ def translate_query(q: str | None) -> str | None | object:
                 return TRANSLATE_DROP
             continue
         fname, fval = m2.group(1).lower(), m2.group(2)
-        if (fname in _HIM_KEYWORDS or fname in _META_FIELD_NAMES
-                or is_window_value(fval)):
-            return TRANSLATE_DROP
         if not _PROSE_TOKEN_RE.match(t):
+            # prose first (a "Re:1h" is a term, not a window mistake —
+            # matching search.parse_query's ordering)
+            if (fname in _HIM_KEYWORDS or fname in _META_FIELD_NAMES
+                    or is_window_value(fval)):
+                return TRANSLATE_DROP
+            # Unknown word:value that isn't prose ("foo:bar") would narrow
+            # the fallback to just the other tokens — same line as
+            # search.parse_query: drop rather than silently narrow.
+            return TRANSLATE_DROP
             # Unknown word:value that isn't prose ("foo:bar") would narrow
             # the fallback to just the other tokens — same line as
             # search.parse_query: drop rather than silently narrow.

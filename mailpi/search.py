@@ -1338,10 +1338,16 @@ def repair_index(*, batch: int = 2000, progress=None) -> dict:
             MAX(indexed_at) per account.
         (Verified via EXPLAIN QUERY PLAN: the per-account window shape uses
         the account index prefix + temp-sort, so an (account, arrival_ts)
-        composite is NOT built — the planner ignores it.)
+        composite is NOT built — the planner ignores it. If per-account windowed
+        listings prove slow on the live store, run ANALYZE (or add
+        idx_messages_account_arrival) and re-check EXPLAIN QUERY PLAN — on an
+        empty/un-ANALYZEd DB the planner prefers the account index.)
         The CREATE INDEXes hold SQLite's write lock for their duration
         (concurrent WRITERS can hit busy_timeout; readers stay fine under
-        WAL), so run this soon after deploying, off-peak.
+        WAL), so run this soon after deploying, off-peak. If per-account
+        windowed listings prove slow on the live store, run ANALYZE (or add
+        idx_messages_account_arrival) and re-check EXPLAIN QUERY PLAN — on
+        an empty/un-ANALYZEd DB the planner prefers the account index.
     """
     import fcntl
 

@@ -175,8 +175,9 @@ def main() -> int:
                    "sync-hook-last-error present but empty/malformed — delete it")
         else:
             parts = [
-                f"{name} at {d.get('at', '?')}: {str(d.get('error', ''))[:100]}"
-                for name, d in sorted(events.items()) if isinstance(d, dict)
+                (f"{name} at {d.get('at', '?')}: {str(d.get('error', ''))[:100]}"
+                 if isinstance(d, dict) else f"{name}: {str(d)[:100]}")
+                for name, d in sorted(events.items())
             ]
             _check("sync_hook_delivery", WARN,
                    "hook POST failure(s) — indexing/classify may be stale: "

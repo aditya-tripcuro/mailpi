@@ -527,24 +527,26 @@ def _inbox_stats(account: str, *, newer_than: float = 0.0,
                 if not e.is_file():
                     continue
                 mt = e.stat().st_mtime
-            except OSError:
+            except OSError as exc:
                 # One file vanishing mid-scan (concurrent new/ -> cur/ rename,
                 # prune) must not abort the rest of the directory — but it IS
                 # recorded: an unreadable file must not read as "counted".
-                scan_errors.append(f"{d.parent.name}/{d.name}: {e.name}: {e}")
+                scan_errors.append(f"{d.parent.name}/{d.name}: {e.name}: {exc}")
                 continue
             if mt > newest:
                 newest = mt
             if mt > newer_than:
                 recent += 1
-            elif tie_mt is not None and mt == tie_mt \
-                    and maildir.message_key(e.name) <= tie_key:
-                # Inside the tie group the watermark claims: only counted as
-                # done when the indexer actually recorded a location (the
-                # indexer verifies the same way — a late same-mtime arrival
-                # with an unseen key is PENDING, not clean).
-                if conn is None:
+            elif tie_mt is not None and mt == tie_mt:
+                # Inside the watermark's same-mtime group the watermark alone
+                # proves nothing: keys at/before the tie cursor are done only
+                # if the indexer actually recorded a location (a late arrival
+                # with an unseen key is PENDING); keys past the cursor are the
+                # unprocessed tail of a capped group — always PENDING.
+                if maildir.message_key(e.name) > tie_key:
                     recent += 1
+                elif conn is None:
+                    recent += 1  # cannot verify — count, never false-clean
                 else:
                     seen = conn.execute(
                         "SELECT 1 FROM message_locations WHERE account=?"
@@ -568,6 +570,7 @@ def index_status(*, refresh: bool = False) -> dict:
     cached_accounts = None
     cached_at = None
     cached_rows = None
+    cached_rows_without_mid = None
     if not refresh:
         try:
             with db.get_conn() as conn:
@@ -584,6 +587,9 @@ def index_status(*, refresh: bool = False) -> dict:
                     r = cached.get("rows")
                     if isinstance(r, int) and not isinstance(r, bool):
                         cached_rows = r
+                    rwm = cached.get("rows_without_mid")
+                    if isinstance(rwm, int) and not isinstance(rwm, bool):
+                        cached_rows_without_mid = rwm
         except (ValueError, TypeError, KeyError):
             pass
 
@@ -645,20 +651,25 @@ def index_status(*, refresh: bool = False) -> dict:
 
     if cached_accounts is not None and cached_rows is not None:
         index_rows = cached_rows
+        rows_without_mid = cached_rows_without_mid
+        if rows_without_mid is None:
+            # legacy cache entry predating the key — one cheap COUNT
+            with db.get_conn() as conn:
+                rows_without_mid = int(conn.execute(
+                    "SELECT COUNT(*) FROM messages WHERE mid IS NULL"
+                ).fetchone()[0])
     else:
-        # Cheap COUNT only — db.index_stats() would SUM(LENGTH(body)) and
+        # Cheap COUNTs only — db.index_stats() would SUM(LENGTH(body)) and
         # GROUP BY across the whole index on every call.
         with db.get_conn() as conn:
             index_rows = int(conn.execute(
                 "SELECT COUNT(*) FROM messages").fetchone()[0])
+            rows_without_mid = int(conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE mid IS NULL").fetchone()[0])
 
-    # Identity-backfill completeness: rows with mid=NULL predate the offline
-    # prepass — their search hits cannot complete the by-mid roundtrip until
-    # `bin/mailpi-index --prepass` runs (see rollout docs).
-    with db.get_conn() as conn:
-        rows_without_mid = int(conn.execute(
-            "SELECT COUNT(*) FROM messages WHERE mid IS NULL").fetchone()[0])
-
+    # rows_without_mid: identity-backfill completeness — rows with mid=NULL
+    # predate the offline prepass and their hits cannot complete the by-mid
+    # roundtrip until `bin/mailpi-index --prepass` runs (rollout docs).
     report = {
         "computed_at": now,
         "index_rows": index_rows,
@@ -675,6 +686,7 @@ def index_status(*, refresh: bool = False) -> dict:
             with db.get_conn() as conn:
                 db.set_setting(conn, INDEX_STATUS_CACHE_KEY, _json.dumps({
                     "computed_at": now, "accounts": per_account, "rows": index_rows,
+                    "rows_without_mid": rows_without_mid,
                 }))
         except Exception:  # noqa: BLE001 — cache is best-effort
             pass

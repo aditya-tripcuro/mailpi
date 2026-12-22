@@ -564,3 +564,28 @@ def test_tie_band_estimate_counts_unseen_late_arrival(fresh_db, tmp_path, monkey
     rep = maintenance.index_status(refresh=True)
     acct = rep["accounts"][0]
     assert acct["inbox_unindexed_estimate"] >= 1  # NOT a false clean
+
+
+def test_tie_tail_estimate_counts_unprocessed_members(fresh_db, tmp_path, monkeypatch):
+    """codex round 9: the unprocessed TAIL of a capped same-mtime group
+    (keys AFTER the tie cursor) must count as pending — never a false clean.
+    Covers the branch dropped in the round-8 rewrite."""
+    import os
+
+    from mailpi import maintenance
+
+    cur = _root(tmp_path) / "Acct" / "INBOX" / "cur"
+    cur.mkdir(parents=True, exist_ok=True)
+    t = 1_790_000_000.0
+    for i, key in enumerate(("1.a", "2.b", "3.c"), start=1):
+        p = _write_eml(cur, f"{key}:2,S", _mk(body=f"tail-{i}", msgid=f"<tt{i}@x>"))
+        os.utime(p, (t, t))
+    # Cap at 1: tie cursor ends at "1.a"; "2.b"/"3.c" unprocessed.
+    r1 = search._index_folders(["Acct"], since_watermark=True, max_files=1)
+    assert r1["indexed"] == 1
+    monkeypatch.setattr("mailpi.accounts.list_real_account_names", lambda: ["Acct"])
+
+    rep = maintenance.index_status(refresh=True)
+    acct = rep["accounts"][0]
+    assert acct["inbox_unindexed_estimate"] == 2, (
+        "the capped group's unprocessed tail must read as pending")
