@@ -84,6 +84,7 @@ def _write_marker(event: str, error: str) -> None:
     swallowed."""
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     lock = None
+    tmp = None
     try:
         lock = _marker_lock()
         prev = _read_marker() or {}

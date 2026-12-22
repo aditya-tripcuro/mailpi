@@ -320,3 +320,38 @@ def test_token_file_refuses_symlink_and_fifo(fresh_db, monkeypatch, tmp_path):
     monkeypatch.setattr(config, "MCP_AGENT_TOKEN_PATH", fifo)
     with pytest.raises(mcp_server.McpAuthError):
         asyncio.run(mcp_server.list_accounts())  # FIFO → refused, no hang
+
+
+def test_expired_purge_under_lock_still_401(fresh_db, monkeypatch):
+    """agy round 15: the opportunistic expired-token DELETE must not turn a
+    DB-busy moment into an unhandled NameError/crash — the 401 stands."""
+    tok = tokens.mint(label="exp-busy", scope="read", ttl_seconds=3600)["plaintext"]
+    with fresh_db.get_conn() as conn:
+        conn.execute(
+            "UPDATE api_tokens SET expires_at='2000-01-01T00:00:00+00:00'"
+            " WHERE label='exp-busy'")
+    monkeypatch.setenv("MAILPI_MCP_TOKEN", tok)
+    with pytest.raises(mcp_server.McpAuthError, match="expired"):
+        asyncio.run(mcp_server.list_accounts())
+
+
+def test_invalid_utf8_token_file_treated_as_absent(fresh_db, monkeypatch, tmp_path):
+    """codex round 15: garbage bytes in the token file are an absent token
+    (diagnostic on stderr), and the resulting refusal is audited."""
+    from mailpi import config
+
+    monkeypatch.delenv("MAILPI_MCP_TOKEN", raising=False)
+    token_file = tmp_path / "cfg" / "agent.token"
+    token_file.parent.mkdir(parents=True)
+    token_file.write_bytes(b"\xff\xfe\xfa\x81")
+    token_file.chmod(0o600)
+    monkeypatch.setattr(config, "MCP_AGENT_TOKEN_PATH", token_file)
+    # Garbage decodes (errors="replace") to a wrong token → "invalid token",
+    # still a clean audited 401 — never an unhandled UnicodeDecodeError.
+    with pytest.raises(mcp_server.McpAuthError):
+        asyncio.run(mcp_server.list_accounts())
+    with fresh_db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT status FROM api_audit WHERE method='MCP'"
+            " ORDER BY id DESC LIMIT 1").fetchone()
+    assert row["status"] == 401

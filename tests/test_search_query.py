@@ -261,3 +261,11 @@ def test_translate_query_prose_and_compound_pins():
         "subject invoice or body invoice or from invoice or to invoice")
     assert himalaya.translate_query("meeting received:1h30m") is himalaya.TRANSLATE_DROP
     assert himalaya.translate_query("foo since:") is himalaya.TRANSLATE_DROP
+
+
+def test_translate_query_rejects_calendar_invalid_dates():
+    from mailpi import himalaya
+
+    assert himalaya.translate_query("after:2026-13-40") is himalaya.TRANSLATE_DROP
+    assert himalaya.translate_query("after:2026-02-30") is himalaya.TRANSLATE_DROP
+    assert himalaya.translate_query("after:2026-01-15") == "after 2026-01-15"

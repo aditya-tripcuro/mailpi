@@ -85,7 +85,9 @@ def _presented_token() -> str | None:
             return None
         data = os.read(fd, 4096).decode("utf-8", errors="replace").strip()
         return data or None
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
+        # A read or decode failure is an ABSENT token: authentication then
+        # fails with the normal audited 401 path, never an unhandled crash.
         _diag(f"agent token file {p} unreadable: {exc}")
         return None
     finally:

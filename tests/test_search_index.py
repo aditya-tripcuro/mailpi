@@ -558,6 +558,8 @@ def test_write_error_defers_folder(fresh_db, tmp_path, monkeypatch):
     import sqlite3 as _sq
 
     cur = tmp_path / "Mail" / "Acct" / "INBOX" / "cur"
+    (tmp_path / "Mail" / "Acct" / "INBOX" / "new").mkdir(parents=True,
+                                                         exist_ok=True)
     for i in (1, 2, 3):
         _write_eml(cur, f"{i}.w{i}:2,S", _mk(body=f"writeerr-{i}", msgid=f"<we{i}@x>"))
 
@@ -609,3 +611,15 @@ def test_excluded_messages_reported_not_silent(fresh_db, tmp_path, monkeypatch):
     with fresh_db.get_conn() as conn:
         rec = _json.loads(fresh_db.get_setting(conn, search.INDEX_RUN_KEY))
     assert rec["reason"] and "excluded" in rec["reason"]
+
+
+def test_missing_noninbox_subdir_defers_unit(fresh_db, tmp_path):
+    """codex round 15: a missing expected scan unit raises under strict_mtime
+    and the unit is DEFERRED (counted), never silently 'success without scan'."""
+    root = tmp_path / "Mail"
+    (root / "Acct" / "INBOX" / "cur").mkdir(parents=True, exist_ok=True)
+    # new/ deliberately missing
+    _write_eml(root / "Acct" / "INBOX" / "cur", "1.a:2,S",
+               _mk(body="missing-new-term", msgid="<mn@x>"))
+    r = search._index_folders(["Acct"], since_watermark=True, max_files=None)
+    assert r["deferred"] >= 1  # the missing new/ unit deferred, not skipped

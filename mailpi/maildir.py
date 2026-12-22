@@ -159,8 +159,19 @@ def iter_dir_messages(dir_path: Path, since_mtime: float = 0.0,
     (no cur/new split — the caller owns which dir it walks). stat() failures
     raise OSError when ``strict_mtime`` (see iter_messages)."""
     if not dir_path.is_dir():
+        # A missing expected dir must not read as an empty scan: under
+        # strict_mtime the caller defers the unit instead of silently
+        # reporting success without scanning it.
+        if strict_mtime:
+            raise OSError(f"missing scan directory: {dir_path}")
         return
-    for f in dir_path.iterdir():
+    try:
+        iterator = list(dir_path.iterdir())
+    except OSError:
+        if strict_mtime:
+            raise
+        return
+    for f in iterator:
         try:
             if not f.is_file():
                 continue

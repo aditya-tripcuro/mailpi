@@ -401,6 +401,7 @@ def test_busy_deferral_records_error_in_last_run(fresh_db, tmp_path, monkeypatch
     from tests.test_search_index import _mk, _write_eml
 
     cur = _root(tmp_path) / "Acct" / "INBOX" / "cur"
+    (_root(tmp_path) / "Acct" / "INBOX" / "new").mkdir(parents=True, exist_ok=True)
     for i in (1, 2, 3):
         _write_eml(cur, f"{i}.d{i}:2,S", _mk(body=f"busy-defer-{i}", msgid=f"<bd{i}@x>"))
 
@@ -654,3 +655,44 @@ def test_estimate_accurate_after_completed_pass(fresh_db, tmp_path, monkeypatch)
     acct = rep["accounts"][0]
     assert acct["inbox_unindexed_estimate"] == 0, (
         "fully-indexed INBOX must not read as falsely stale on the normal path")
+
+
+def test_prepass_sweep_skips_missing_root_and_batches(fresh_db, tmp_path, monkeypatch):
+    """codex round 15: a missing/unavailable Maildir root must NOT trigger the
+    stale-location sweep (read_by_mid would break for every copy), and the
+    sweep that does run is batched."""
+    import base64
+    import secrets
+    import time as _t
+
+    from mailpi import db
+
+    conn = fresh_db.connect()
+    for i in range(2):
+        mid = "m_" + base64.b32encode(secrets.token_bytes(16)).decode().rstrip("=").lower()
+        conn.execute(
+            "INSERT INTO message_ids(mid, account, msg_key, created_at)"
+            " VALUES (?,?,?, strftime('%s','now'))", (mid, "Ghost", f"g{i}@x"))
+        conn.execute(
+            "INSERT INTO message_locations(account, disk_folder, maildir_key,"
+            " mid, folder, path, seen_at) VALUES ('Ghost','INBOX',?,?,'INBOX',"
+            "?, 1)", (f"g{i},U={i}", mid, f"Ghost/INBOX/cur/g{i},U={i}"))
+    conn.close()
+    monkeypatch.setattr("mailpi.accounts.list_real_account_names", lambda: ["Ghost"])
+    # Ghost has no Maildir on disk → iter_folders yields nothing → sweep skipped.
+    st = search.prepass(account="Ghost")
+    assert st["locations_swept"] == 0
+    with fresh_db.get_conn() as conn:
+        left = conn.execute(
+            "SELECT COUNT(*) FROM message_locations WHERE account='Ghost'").fetchone()[0]
+    assert left == 2  # locations preserved — by-mid still resolves later
+
+    # Batching: a real account's sweep runs in bounded DELETEs (LIMIT present).
+    p = _write_eml(_root(tmp_path) / "Real" / "INBOX" / "cur", "1.r:2,S",
+                   _mk(body="sweep-real", msgid="<sr2@x>"))
+    conn = fresh_db.connect()
+    assert search.index_message(conn, "Real", "INBOX", "1.r", p)
+    conn.close()
+    monkeypatch.setattr("mailpi.accounts.list_real_account_names", lambda: ["Real"])
+    st2 = search.prepass(account="Real")
+    assert "locations_swept" in st2

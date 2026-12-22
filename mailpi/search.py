@@ -673,14 +673,16 @@ def run_index_pass(*, record: bool = True) -> dict:
             raise
         if record:
             error = None
-            if result.get("excluded"):
-                result["reason"] = (
-                    f"{result['excluded']} malformed message(s) permanently "
-                    "excluded from the index")
+            parts = []
             if result.get("deferred"):
-                error = (f"{result['deferred']} folder(s) deferred — unreadable or"
-                         " busy mail was NOT indexed; some recent mail may be"
-                         " missing from search results")
+                parts.append(f"{result['deferred']} folder unit(s) deferred — "
+                             "unreadable or busy mail was NOT indexed; some "
+                             "recent mail may be missing from search results")
+            if result.get("excluded"):
+                parts.append(f"{result['excluded']} malformed message(s) "
+                             "permanently excluded from the index")
+            if parts:
+                error = "; ".join(parts)
                 result["reason"] = error
             elif result.get("skipped") and result.get("reason"):
                 # e.g. FTS5 missing — a skipped run recorded WITHOUT an error
@@ -822,8 +824,11 @@ def prepass(account: str | None = None, *, progress=None) -> dict:
         "locations_swept": 0, "paths_relativized": 0, "errors": 0,
     }
     for acct in names:
-        walked_all = True
+        walked_all = False  # stays False for a missing/unavailable Maildir
+        folders_seen = 0
         for disk_folder, folder_dir in maildir.iter_folders(acct):
+            folders_seen += 1
+            walked_all = True
             conn = db.connect()
             try:
                 conn.execute("BEGIN")
@@ -896,13 +901,24 @@ def prepass(account: str | None = None, *, progress=None) -> dict:
                 walked_all = False
             finally:
                 conn.close()
-        if walked_all:
-            with db.get_conn() as conn:
-                cur = conn.execute(
-                    "DELETE FROM message_locations WHERE account=? AND seen_at < ?",
-                    (acct, started),
-                )
-                st["locations_swept"] += cur.rowcount or 0
+        if walked_all and folders_seen > 0:
+            # Sweep only after a VERIFIED complete walk (a missing Maildir
+            # root yields no folders — sweeping then would break read_by_mid
+            # for every recorded copy in the account). Batched by rowid per
+            # the AGENTS.md delete rule: one unbounded DELETE over 10^5
+            # location rows would hold the write lock for minutes.
+            while True:
+                with db.get_conn() as conn:
+                    cur = conn.execute(
+                        "DELETE FROM message_locations WHERE rowid IN ("
+                        "SELECT rowid FROM message_locations WHERE account=?"
+                        " AND seen_at < ? LIMIT ?)",
+                        (acct, started, batch),
+                    )
+                    swept = cur.rowcount or 0
+                    st["locations_swept"] += swept
+                if not swept:
+                    break
     # Legacy absolute paths → relative (path is not an FTS column, so this
     # does not re-index anything). Batched by id range.
     root = str(maildir.MAILDIR_ROOT).rstrip("/") + "/"

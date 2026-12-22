@@ -114,6 +114,8 @@ def test_timer_command_acquires_lock_and_indexes(fresh_db, tmp_path, monkeypatch
     # 2. End-to-end: real subprocess, isolated HOME/data, one message on disk.
     home = tmp_path / "timerhome"
     data = home / ".local" / "share" / "mailpi"
+    (tmp_path / "Mail" / "TimerAcct" / "INBOX" / "new").mkdir(parents=True,
+                                                              exist_ok=True)
     mail = tmp_path / "Mail" / "TimerAcct" / "INBOX" / "cur"
     mail.mkdir(parents=True, exist_ok=True)
     m = EmailMessage()
