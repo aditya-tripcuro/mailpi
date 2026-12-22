@@ -287,12 +287,16 @@ def translate_query(q: str | None) -> str | None | object:
     for t in tokens:
         m2 = _COLON_SPLIT_RE.match(t)
         if m2 is None:
-            # `since:` with nothing after the colon is still a supplied
-            # filter when mixed in ("foo since:") — fail loud, never narrow.
-            if _COLON_TOKEN_RE.match(t) and (
-                    t.lower().rstrip(":") in _HIM_KEYWORDS
-                    or t.lower().rstrip(":") in _META_FIELD_NAMES):
-                return TRANSLATE_DROP
+            # `word:` with nothing after the colon, mixed into a query
+            # ("invoice received:"): a supplied filter with no value. Known
+            # filter names always DROP; unknown prefixes DROP too unless
+            # they're prose (Re:/Fwd:/...) — mirroring search.parse_query.
+            if _COLON_TOKEN_RE.match(t):
+                name = t.lower().rstrip(":")
+                if name in _HIM_KEYWORDS or name in _META_FIELD_NAMES:
+                    return TRANSLATE_DROP
+                if not _PROSE_TOKEN_RE.match(name + ":"):
+                    return TRANSLATE_DROP
             continue
         fname, fval = m2.group(1).lower(), m2.group(2)
         if not _PROSE_TOKEN_RE.match(t):
@@ -301,10 +305,6 @@ def translate_query(q: str | None) -> str | None | object:
             if (fname in _HIM_KEYWORDS or fname in _META_FIELD_NAMES
                     or is_window_value(fval)):
                 return TRANSLATE_DROP
-            # Unknown word:value that isn't prose ("foo:bar") would narrow
-            # the fallback to just the other tokens — same line as
-            # search.parse_query: drop rather than silently narrow.
-            return TRANSLATE_DROP
             # Unknown word:value that isn't prose ("foo:bar") would narrow
             # the fallback to just the other tokens — same line as
             # search.parse_query: drop rather than silently narrow.

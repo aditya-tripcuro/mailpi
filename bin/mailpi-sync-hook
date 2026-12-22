@@ -146,10 +146,6 @@ def _clear_events(names: tuple[str, ...], before: float | None = None) -> None:
                     "at": prev.get("at"), "error": prev.get("error"),
                     "base_url": prev.get("base_url"),
                 }
-        events = prev.get("events")
-        if not isinstance(events, dict):
-            _marker_path().unlink()
-            return
         def _resolved(name: str) -> bool:
             if name not in names:
                 return False

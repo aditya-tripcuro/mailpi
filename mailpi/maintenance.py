@@ -633,30 +633,16 @@ def index_status(*, refresh: bool = False) -> dict:
             except (TypeError, ValueError):
                 acct_wm = 0.0
             tie = (acct_wm, tie_raw) if tie_raw and acct_wm > 0 else None
-            # Scandir FIRST: holding a read connection open across the whole
-            # directory walk would delay WAL checkpoints on SD card.
+            # One scandir pass; tie-band verification opens the DB only
+            # when the scan found same-mtime candidates (never holding a
+            # read connection across the whole directory walk on SD card).
             stats = _inbox_stats(name, newer_than=acct_wm, tie=tie)
-            if stats["scan_errors"]:
-                # tie-band location lookups need the DB only when the scan
-                # found same-mtime candidates — rerun under the connection.
+            if stats.get("tie_band_unverified") and tie:
+                # Verify tie-band candidates against recorded locations —
+                # the DB opens only when same-mtime candidates were found.
                 with db.get_conn() as conn:
                     stats = _inbox_stats(name, newer_than=acct_wm, tie=tie,
                                          conn=conn)
-                    newest_indexed = conn.execute(
-                        "SELECT MAX(indexed_at) FROM messages WHERE account=?",
-                        (name,),
-                    ).fetchone()[0]
-                acct = accounts_mod.get_account(name) or {}
-                per_account.append({
-                    "name": name,
-                    "status": acct.get("status"),
-                    "last_synced_at": acct.get("last_synced_at"),
-                    "inbox_unindexed_estimate": stats["newer_than"],
-                    "inbox_newest_file_ts": stats["newest_mtime"],
-                    "inbox_scan_errors": stats["scan_errors"],
-                    "newest_indexed_at": newest_indexed,
-                })
-                continue
             with db.get_conn() as conn:
                 newest_indexed = conn.execute(
                     "SELECT MAX(indexed_at) FROM messages WHERE account=?", (name,)
@@ -668,7 +654,8 @@ def index_status(*, refresh: bool = False) -> dict:
                 "last_synced_at": acct.get("last_synced_at"),
                 # estimate: INBOX files with mtime above this account's INBOX
                 # watermark (not an exact unindexed count — flag moves and
-                # re-saves bump mtimes too)
+                # re-saves bump mtimes too); tie-band members are
+                # location-verified when present
                 "inbox_unindexed_estimate": stats["newer_than"],
                 "inbox_newest_file_ts": stats["newest_mtime"],
                 # non-empty when the INBOX could not be scanned: the estimate
