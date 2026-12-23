@@ -689,3 +689,32 @@ def test_dedup_cross_folder_copy_not_reindexed_or_pending(fresh_db, tmp_path, mo
     rep = maintenance.index_status(refresh=True)
     assert rep["accounts"][0]["inbox_unindexed_estimate"] == 0
     assert search.search_messages("dedup-term")["total"] == 1
+
+
+def test_dedup_cross_folder_capped_burst_drains_no_livelock(fresh_db, tmp_path, monkeypatch):
+    """round 20 (codex SHOULD-FIX): a same-mtime burst of the SAME messages in
+    INBOX + [Gmail].All Mail, larger than max_files, must DRAIN across capped
+    passes and converge (a later pass indexes 0) — not livelock re-indexing the
+    deduped copies forever (the round-18 regression)."""
+    import os
+
+    root = tmp_path / "Mail"
+    monkeypatch.setattr(search.maildir, "MAILDIR_ROOT", root)
+    monkeypatch.setattr("mailpi.accounts.list_real_account_names", lambda: ["G"])
+    T = 1_700_000_000
+    for folder in ("INBOX", "[Gmail].All Mail"):
+        d = root / "G" / folder / "cur"
+        (root / "G" / folder / "new").mkdir(parents=True, exist_ok=True)
+        for i in range(4):
+            p = _write_eml(d, f"{i}.a:2,S",
+                           _mk(body=f"burst-{i}", msgid=f"<burst{i}@x>"))
+            os.utime(p, (T, T))
+    # Drain with a cap BELOW the per-folder burst size.
+    converged = False
+    for _ in range(20):
+        if search._index_folders(["G"], since_watermark=True, max_files=3)["indexed"] == 0:
+            converged = True
+            break
+    assert converged, "capped same-mtime dedup burst must drain, not livelock"
+    for i in range(4):
+        assert search.search_messages(f"burst-{i}")["total"] == 1

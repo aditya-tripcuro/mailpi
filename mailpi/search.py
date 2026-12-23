@@ -476,10 +476,11 @@ def _index_folders(
                             # writes locations for not-yet-indexed mail). A
                             # prepass-located-but-unindexed file's mid has no
                             # messages row → not skipped (indexed). An excluded
-                            # file (failed before _upsert_location) has no
-                            # location → re-listed and re-excluded at this
-                            # boundary each pass — bounded noise, never lost mail.
-                            # Uses the location PK + idx_messages_mid.
+                            # file never ran _UPSERT_SQL, so it has no messages
+                            # row (with or without a location) → join returns
+                            # None → re-listed and re-excluded at this boundary
+                            # each pass — bounded noise, never lost mail. Uses
+                            # the location PK + idx_messages_mid.
                             seen = conn.execute(
                                 "SELECT 1 FROM message_locations l"
                                 " JOIN messages m ON m.mid = l.mid"
