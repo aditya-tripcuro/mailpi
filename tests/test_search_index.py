@@ -710,11 +710,21 @@ def test_dedup_cross_folder_capped_burst_drains_no_livelock(fresh_db, tmp_path, 
                            _mk(body=f"burst-{i}", msgid=f"<burst{i}@x>"))
             os.utime(p, (T, T))
     # Drain with a cap BELOW the per-folder burst size.
+    from mailpi import maintenance
+
     converged = False
     for _ in range(20):
-        if search._index_folders(["G"], since_watermark=True, max_files=3)["indexed"] == 0:
+        r = search._index_folders(["G"], since_watermark=True, max_files=3)
+        if r["indexed"] == 0:
+            # A zero-indexed pass is only true convergence if nothing was
+            # DEFERRED (else a deferred second-folder copy would masquerade as
+            # drained).
+            assert r["deferred"] == 0, "a deferred copy must not fake convergence"
             converged = True
             break
     assert converged, "capped same-mtime dedup burst must drain, not livelock"
+    # Nothing left pending in the freshness signal agents actually read.
+    assert maintenance.index_status(refresh=True)["accounts"][0][
+        "inbox_unindexed_estimate"] == 0
     for i in range(4):
         assert search.search_messages(f"burst-{i}")["total"] == 1
