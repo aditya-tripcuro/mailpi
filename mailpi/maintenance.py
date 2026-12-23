@@ -514,7 +514,7 @@ def _dir_stats(dir_path, account: str, *, newer_than: float = 0.0,
     if not dir_path.is_dir():
         # A missing expected dir (unavailable/unmounted Maildir) must never
         # read as "nothing pending" — surface it like an error.
-        return {"newest_mtime": None, "newer_than": 0,
+        return {"newest_mtime": None, "dir_mtime": None, "newer_than": 0,
                 "scan_errors": [f"{dir_path}: missing directory"],
                 "tie_band_unverified": False}
     try:
@@ -523,9 +523,18 @@ def _dir_stats(dir_path, account: str, *, newer_than: float = 0.0,
     except OSError as exc:
         # An unreadable INBOX must never read as "clean / zero pending":
         # surface it so the freshness gate cannot pass blind.
-        return {"newest_mtime": None, "newer_than": 0,
+        return {"newest_mtime": None, "dir_mtime": None, "newer_than": 0,
                 "scan_errors": [f"{dir_path}: {exc}"],
                 "tie_band_unverified": False}
+    try:
+        # The DIRECTORY's own mtime (not the newest file's) is what the indexer
+        # compares against its watermark to detect a backward clock step
+        # (search._index_folders). index_status must compare the same quantity,
+        # or deleting/archiving the newest INBOX file (which lowers newest_file
+        # but not dir mtime) raises a spurious "clock stepped backward" error.
+        dir_mtime = dir_path.stat().st_mtime
+    except OSError:
+        dir_mtime = None
     for e in entries:
         try:
             if not e.is_file():
@@ -560,7 +569,8 @@ def _dir_stats(dir_path, account: str, *, newer_than: float = 0.0,
                 ).fetchone()
                 if seen is None:
                     recent += 1
-    return {"newest_mtime": int(newest) if newest else None, "newer_than": recent,
+    return {"newest_mtime": int(newest) if newest else None,
+            "dir_mtime": dir_mtime, "newer_than": recent,
             "scan_errors": scan_errors, "tie_band_unverified": tie_band_unverified}
 
 
@@ -649,8 +659,8 @@ def index_status(*, refresh: bool = False) -> dict:
                     # during the step sit BELOW the watermark — the estimate
                     # would read clean, so surface the condition explicitly
                     # until the next index pass's full subdir rescan fixes it.
-                    if sub_wm > 0 and stats["newest_mtime"] is not None \
-                            and stats["newest_mtime"] < sub_wm - 1.0:
+                    if sub_wm > 0 and stats["dir_mtime"] is not None \
+                            and stats["dir_mtime"] < sub_wm - 1.0:
                         scan_errors.append(
                             f"INBOX/{sub}: dir mtime below watermark (clock"
                             " stepped backward — rescan pending)")

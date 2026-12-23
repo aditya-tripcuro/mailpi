@@ -696,3 +696,130 @@ def test_prepass_sweep_skips_missing_root_and_batches(fresh_db, tmp_path, monkey
     monkeypatch.setattr("mailpi.accounts.list_real_account_names", lambda: ["Real"])
     st2 = search.prepass(account="Real")
     assert "locations_swept" in st2
+
+
+def test_prepass_preserves_location_when_file_unreadable(fresh_db, tmp_path):
+    """round 17 (codex + agy MUST-FIX): a still-present file that cannot be read
+    during prepass must NOT have its recorded location swept — read_by_mid would
+    break for a message physically still on disk. The per-file read failure sets
+    the sticky walk_error that defers the account sweep."""
+    import os
+
+    cur = _root(tmp_path) / "Work" / "INBOX" / "cur"
+    (_root(tmp_path) / "Work" / "INBOX" / "new").mkdir(parents=True, exist_ok=True)
+    p = _write_eml(cur, "ur.file,U=7:2,S",
+                   _mk(subject="Unreadable", body="x", msgid="<ur@x>"))
+    key = "ur.file,U=7"
+    conn = fresh_db.connect()
+    conn.execute("INSERT INTO message_ids(mid, account, msg_key, created_at)"
+                 " VALUES ('m_ur','Work',?, strftime('%s','now'))", (key,))
+    # Location with NO content_hash + old seen_at: prepass takes the READ path
+    # (not the cheap refresh branch) and must defer the sweep on a read failure.
+    conn.execute(
+        "INSERT INTO message_locations(account, disk_folder, maildir_key, mid,"
+        " folder, path, seen_at) VALUES ('Work','INBOX',?, 'm_ur','INBOX',?, 1)",
+        (key, "Work/INBOX/cur/ur.file,U=7:2,S"))
+    conn.close()
+
+    os.chmod(p, 0o000)
+    try:
+        st = search.prepass(account="Work")
+    finally:
+        os.chmod(p, 0o644)
+    assert st["errors"] >= 1
+    assert st["locations_swept"] == 0
+    with fresh_db.get_conn() as conn:
+        left = conn.execute(
+            "SELECT COUNT(*) FROM message_locations WHERE account='Work'").fetchone()[0]
+    assert left == 1  # preserved despite the unreadable file
+
+
+def test_prepass_sticky_walk_error_across_folders(fresh_db, tmp_path, monkeypatch):
+    """round 17 (agy SHOULD-FIX): an unreadable file in ONE folder defers the
+    whole ACCOUNT's stale-location sweep — a later clean folder must not
+    re-enable it. Folder 'AA' (walked first, unreadable) trips walk_error;
+    folder 'ZZ' (clean, walked second) must not reset it and let the sweep run."""
+    import os
+
+    bad = _write_eml(_root(tmp_path) / "Acct" / "AA" / "cur", "bad.a,U=1:2,S",
+                     _mk(body="x", msgid="<ba@x>"))
+    (_root(tmp_path) / "Acct" / "AA" / "new").mkdir(parents=True, exist_ok=True)
+    _write_eml(_root(tmp_path) / "Acct" / "ZZ" / "cur", "good.b,U=2:2,S",
+               _mk(body="y", msgid="<gb@x>"))
+    (_root(tmp_path) / "Acct" / "ZZ" / "new").mkdir(parents=True, exist_ok=True)
+    conn = fresh_db.connect()
+    conn.execute("INSERT INTO message_ids(mid, account, msg_key, created_at)"
+                 " VALUES ('m_stale','Acct','stale@x', strftime('%s','now'))")
+    conn.execute(
+        "INSERT INTO message_locations(account, disk_folder, maildir_key, mid,"
+        " folder, path, seen_at) VALUES ('Acct','ZZ','stale,U=9','m_stale','ZZ',"
+        "'Acct/ZZ/cur/stale,U=9', 1)")
+    conn.close()
+    monkeypatch.setattr("mailpi.accounts.list_real_account_names", lambda: ["Acct"])
+
+    os.chmod(bad, 0o000)
+    try:
+        st = search.prepass(account="Acct")
+    finally:
+        os.chmod(bad, 0o644)
+    assert st["locations_swept"] == 0, "walk_error must suppress the account sweep"
+    with fresh_db.get_conn() as conn:
+        left = conn.execute(
+            "SELECT COUNT(*) FROM message_locations WHERE mid='m_stale'").fetchone()[0]
+    assert left == 1  # preserved: the account was not fully walked
+
+
+def test_prepass_multibatch_sweep(fresh_db, tmp_path, monkeypatch):
+    """round 17 (agy SHOULD-FIX): a clean walk sweeps ALL stale locations even
+    when they exceed one delete batch."""
+    _write_eml(_root(tmp_path) / "Acct" / "INBOX" / "cur", "live.1,U=1:2,S",
+               _mk(body="live", msgid="<lv@x>"))
+    (_root(tmp_path) / "Acct" / "INBOX" / "new").mkdir(parents=True, exist_ok=True)
+    conn = fresh_db.connect()
+    for i in range(5):
+        conn.execute("INSERT INTO message_ids(mid, account, msg_key, created_at)"
+                     " VALUES (?,?,?, strftime('%s','now'))",
+                     (f"m_s{i}", "Acct", f"s{i}@x"))
+        conn.execute(
+            "INSERT INTO message_locations(account, disk_folder, maildir_key, mid,"
+            " folder, path, seen_at) VALUES ('Acct','INBOX',?,?,'INBOX',?, 1)",
+            (f"s{i},U={i}", f"m_s{i}", f"Acct/INBOX/cur/s{i},U={i}"))
+    conn.close()
+    monkeypatch.setattr("mailpi.accounts.list_real_account_names", lambda: ["Acct"])
+    monkeypatch.setattr("mailpi.config.SEARCH_INDEX_BATCH", 2)
+    st = search.prepass(account="Acct")
+    assert st["locations_swept"] == 5, "all stale rows swept across batches"
+    with fresh_db.get_conn() as conn:
+        left = conn.execute("SELECT COUNT(*) FROM message_locations"
+                            " WHERE account='Acct' AND seen_at=1").fetchone()[0]
+    assert left == 0
+
+
+def test_index_status_clock_step_uses_dir_mtime(fresh_db, tmp_path, monkeypatch):
+    """round 17 (agy MUST-FIX): the backward-clock-step check compares the INBOX
+    subdir's OWN mtime against its watermark — not the newest file's. Deleting or
+    archiving the newest message (which lowers the newest-file mtime but bumps
+    the dir mtime) must NOT raise a spurious 'clock stepped backward'; a genuine
+    backward step (dir mtime itself below the watermark) still must."""
+    import os
+
+    from mailpi import db, maintenance
+
+    inbox = _root(tmp_path) / "Acct" / "INBOX"
+    (inbox / "new").mkdir(parents=True, exist_ok=True)
+    p = _write_eml(inbox / "cur", "c.c,U=1:2,S", _mk(body="x", msgid="<cs@x>"))
+    monkeypatch.setattr("mailpi.accounts.list_real_account_names", lambda: ["Acct"])
+
+    T_low, T_mid, T_high = 1000.0, 2000.0, 3000.0
+    os.utime(p, (T_low, T_low))        # newest FILE mtime is low...
+    os.utime(inbox / "cur", (T_high, T_high))   # ...but the DIR mtime is high
+    db.set_setting_global("search_scan_ts:Acct:INBOX:cur", repr(T_mid))
+
+    errs = maintenance.index_status(refresh=True)["accounts"][0]["inbox_scan_errors"]
+    assert not any("clock stepped backward" in e for e in errs), (
+        "dir mtime above watermark must not read as a backward clock step")
+
+    os.utime(inbox / "cur", (T_low, T_low))     # genuine backward step
+    errs = maintenance.index_status(refresh=True)["accounts"][0]["inbox_scan_errors"]
+    assert any("clock stepped backward" in e for e in errs), (
+        "dir mtime below watermark must surface the backward clock step")

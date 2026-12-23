@@ -166,7 +166,9 @@ def _clear_events(names: tuple[str, ...], before: float | None = None) -> None:
             if not isinstance(entry, dict):
                 return True
             ts = entry.get("ts")
-            if isinstance(ts, (int, float)):
+            # bool is an int subclass: a malformed `"ts": true` must NOT be
+            # read as the stamp 1 (which would clear a fresh failure marker).
+            if isinstance(ts, (int, float)) and not isinstance(ts, bool):
                 # Fractional-precision stamp: compare directly against the
                 # fractional invocation start — no rounding to lose.
                 return ts < before

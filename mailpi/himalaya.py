@@ -233,7 +233,13 @@ def is_window_value(value: str) -> bool:
     """True if ``value`` looks like a window spec this grammar would have
     understood (relative span or YYYY-MM-DD, case-insensitive so `since:1H`
     is caught too). Used by both the envelope query drop check and
-    search.parse_query's unknown-filter rejection."""
+    search.parse_query's unknown-filter rejection.
+
+    Deliberately a SUPERSET of ``search._RELATIVE_RE`` (it also matches ``w``,
+    ``ms`` and fractional spans like ``1.5h``): both paths fail loud on these,
+    only the error wording differs, and a broader detector rejects more agent
+    window-mistakes as window-shaped rather than letting them fall through to a
+    literal full-text term."""
     v = (value or "").strip().lower()
     if _WINDOW_VALUE_RE.match(v):
         return True

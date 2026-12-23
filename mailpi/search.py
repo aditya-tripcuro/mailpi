@@ -401,6 +401,15 @@ def _index_folders(
                     except OSError:
                         newest_sub = None
                     if newest_sub is not None and newest_sub < stored_wm - 1.0:
+                        # Known edge case (SAFE, accepted): if a file written
+                        # under the OLD clock survives with an mtime above the
+                        # post-step dir mtime, the rescan restores the watermark
+                        # from that file (> dir mtime), so every later pass
+                        # re-trips this guard and re-rescans until the dir mtime
+                        # catches up or that file moves. Rescans are idempotent
+                        # (no mail lost, just repeated work); a precise fix needs
+                        # a persisted per-subdir dir-mtime watermark — deferred
+                        # as its own change to keep this model stable.
                         log.warning(
                             "index: %s/%s/%s clock stepped backward (dir mtime"
                             " below watermark) — full subdir rescan",
@@ -517,9 +526,17 @@ def _index_folders(
                         if ok:
                             indexed += 1
                             pending += 1
-                            last_processed = (maildir_key, mtime)
                             if progress is not None:
                                 progress(indexed, path)
+                        # Advance the resume cursor for BOTH indexed and
+                        # permanently-excluded entries: exclusion is terminal,
+                        # so the watermark must move past a corrupt file or
+                        # every later pass re-parses and re-excludes it forever.
+                        # Only `ok` entries grow `pending` (batch sizing /
+                        # rollback accounting); an exclusion's partials flush at
+                        # the next batch or the final COMMIT, which precedes the
+                        # watermark advance below.
+                        last_processed = (maildir_key, mtime)
                         if pending >= batch:
                             conn.execute("COMMIT")
                             # Truncate the WAL every batch during a FULL BACKFILL so
@@ -853,8 +870,15 @@ def prepass(account: str | None = None, *, progress=None) -> dict:
                             hdr = hdr_parser.parsebytes(raw)
                             rid = str(hdr["Message-ID"]) if hdr["Message-ID"] else None
                         except Exception as exc:  # noqa: BLE001
+                            # A still-present file we cannot read/parse: its
+                            # location row must NOT be swept (the end-of-account
+                            # sweep below deletes rows not refreshed this run,
+                            # which would break read_by_mid for a file that is
+                            # physically still on disk). Defer the sweep by
+                            # marking the account's walk incomplete.
                             log.warning("prepass: unreadable %s: %s", path, exc)
                             st["errors"] += 1
+                            walk_error = True
                             continue
                         chash = maildir.content_hash(raw)
                         key = _msg_key(rid, maildir_key, chash)
@@ -893,15 +917,20 @@ def prepass(account: str | None = None, *, progress=None) -> dict:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK")
                 walk_error = True
-                if isinstance(exc, OSError) or not _is_transient_db_error(exc):
-                    # Unreadable entry/dir (strict iteration raises): keep
-                    # what committed, but this account is not fully walked —
-                    # its stale locations are not swept this run.
-                    log.warning("prepass: %s/%s unreadable, will resume next"
-                                " run: %s", acct, disk_folder, exc)
-                    continue
-                log.warning("prepass: %s/%s busy, will resume next run: %s", acct, disk_folder, exc)
-                walked_all = False
+                if not isinstance(exc, OSError) and not _is_transient_db_error(exc):
+                    # A non-transient DB failure (disk full, corruption, schema
+                    # mismatch) is not something a later pass recovers from —
+                    # fail loud instead of silently finishing a partial prepass
+                    # that looks successful. walk_error already suppresses the
+                    # sweep; the raise propagates to the CLI's non-zero exit.
+                    raise
+                # Unreadable entry/dir (strict iteration raises) or a transient
+                # busy DB: keep what committed, but this account is not fully
+                # walked — its stale locations are not swept this run. Resume
+                # next run.
+                log.warning("prepass: %s/%s deferred, will resume next run: %s",
+                            acct, disk_folder, exc)
+                continue
             finally:
                 conn.close()
         if not walk_error and folders_seen > 0:

@@ -310,3 +310,46 @@ def test_same_second_newer_failure_survives_scoped_clear(tmp_path, monkeypatch):
         }}))
     msh._clear_events(("stop",), before=T0 + 0.8)
     assert not marker_path.exists()
+
+
+def test_fractional_ts_same_second_survive_and_clear(tmp_path, monkeypatch):
+    """round 17 (agy SHOULD-FIX): round 16 added a fractional `ts` stamp that was
+    never tested. A failure stamped just AFTER the invocation start survives; one
+    stamped just BEFORE clears. And (round 17 NIT) a malformed boolean `ts` must
+    NOT be read as the integer stamp 1 — it falls through to the `at` stamp."""
+    import importlib.util
+    import time as _t
+    from importlib.machinery import SourceFileLoader
+
+    loader = SourceFileLoader("msh2", str(HOOK))
+    spec = importlib.util.spec_from_loader("msh2", loader)
+    msh = importlib.util.module_from_spec(spec)
+    loader.exec_module(msh)
+
+    marker_path = tmp_path / "data" / "sync-hook-last-error"
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(msh, "_marker_path", lambda: marker_path)
+
+    before = 1_800_000_000.5
+    future_at = _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime(1_800_000_600))
+
+    def _write(ts, at="unparseable"):
+        marker_path.write_text(json.dumps({
+            "at": at,
+            "events": {"stop": {"ts": ts, "at": at, "error": "f", "base_url": "u"}}}))
+
+    # Same-second NEWER fractional ts (ts > before): must survive.
+    _write(before + 0.3)
+    msh._clear_events(("stop",), before=before)
+    assert marker_path.exists(), "same-second newer fractional ts must survive"
+
+    # Same-second OLDER fractional ts (ts < before): must clear.
+    _write(before - 0.3)
+    msh._clear_events(("stop",), before=before)
+    assert not marker_path.exists(), "same-second older fractional ts must clear"
+
+    # Boolean ts must NOT resolve as stamp 1; it falls through to a NEWER `at`
+    # stamp, so the fresh failure survives.
+    _write(True, at=future_at)
+    msh._clear_events(("stop",), before=before)
+    assert marker_path.exists(), "boolean ts must not be read as the integer 1"

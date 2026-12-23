@@ -110,6 +110,10 @@ def test_prepass_records_locations_converts_legacy_key_and_relativizes(root, mon
     pa = _write_eml(root / "Work" / "INBOX" / "cur", "1.a:2,S", shared)
     _write_eml(root / "Acme" / "INBOX" / "cur", "2.b:2,S", shared)
     nomid = _write_eml(root / "Work" / "INBOX" / "cur", "3.c:2,S", _mk(body="no id", msgid=None))
+    # Real Maildir folders always have new/ beside cur/; prepass (strict walk)
+    # defers a folder missing an expected subdir.
+    (root / "Work" / "INBOX" / "new").mkdir(parents=True, exist_ok=True)
+    (root / "Acme" / "INBOX" / "new").mkdir(parents=True, exist_ok=True)
     # Simulate rows written by the old indexer: absolute path, no mid, mk: key.
     with db.get_conn() as conn:
         for key, path, mk in (("s@x", pa, "1.a"), ("mk:3.c", nomid, "3.c")):
@@ -134,6 +138,7 @@ def test_prepass_records_locations_converts_legacy_key_and_relativizes(root, mon
 def test_prepass_sweeps_locations_whose_file_is_gone(root, monkeypatch):
     monkeypatch.setattr("mailpi.accounts.list_real_account_names", lambda: ["Work"])
     p = _write_eml(root / "Work" / "INBOX" / "cur", "1.a:2,S", _mk(msgid="<gone@x>"))
+    (root / "Work" / "INBOX" / "new").mkdir(parents=True, exist_ok=True)
     search.prepass()
     p.unlink()
     res = search.prepass()

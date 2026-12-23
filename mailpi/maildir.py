@@ -138,8 +138,20 @@ def iter_messages(folder_dir: Path, subdirs=("cur", "new"), since_mtime: float =
     for sub in subdirs:
         d = folder_dir / sub
         if not d.is_dir():
+            # Under strict_mtime a missing expected subdir must not read as an
+            # empty scan (matching iter_dir_messages): the watermark caller
+            # defers the folder instead of silently advancing past mail it
+            # never saw.
+            if strict_mtime:
+                raise OSError(f"missing scan directory: {d}")
             continue
-        for f in d.iterdir():
+        try:
+            entries = list(d.iterdir())
+        except OSError:
+            if strict_mtime:
+                raise
+            continue
+        for f in entries:
             try:
                 if not f.is_file():
                     continue
