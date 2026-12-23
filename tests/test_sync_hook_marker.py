@@ -353,3 +353,11 @@ def test_fractional_ts_same_second_survive_and_clear(tmp_path, monkeypatch):
     _write(True, at=future_at)
     msh._clear_events(("stop",), before=before)
     assert marker_path.exists(), "boolean ts must not be read as the integer 1"
+
+    # NaN / ±Infinity / out-of-float-range int (10**400 overflows isfinite) are
+    # not real stamps: they fall through to the (future) `at` and must neither
+    # clear the marker nor crash the hook.
+    for bad in (float("nan"), float("inf"), float("-inf"), 10 ** 400):
+        _write(bad, at=future_at)
+        msh._clear_events(("stop",), before=before)
+        assert marker_path.exists(), f"invalid ts {bad!r} must not clear the marker"

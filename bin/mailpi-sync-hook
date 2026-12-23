@@ -169,13 +169,20 @@ def _clear_events(names: tuple[str, ...], before: float | None = None) -> None:
             ts = entry.get("ts")
             # bool is an int subclass: a malformed `"ts": true` must NOT be
             # read as the stamp 1 (which would clear a fresh failure marker).
-            # math.isfinite rejects a hand-corrupted NaN / ±Infinity (a
-            # -Infinity would otherwise satisfy `< before` and clear).
-            if isinstance(ts, (int, float)) and not isinstance(ts, bool) \
-                    and math.isfinite(ts):
-                # Fractional-precision stamp: compare directly against the
-                # fractional invocation start — no rounding to lose.
-                return ts < before
+            if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+                try:
+                    # Reject a hand-corrupted NaN / ±Infinity (a -Infinity
+                    # would otherwise satisfy `< before` and clear). isfinite
+                    # raises OverflowError on an out-of-float-range int
+                    # (e.g. 10**400) — also treat that as not-a-stamp so a
+                    # malformed marker can't crash this hook and block sync.
+                    finite = math.isfinite(ts)
+                except OverflowError:
+                    finite = False
+                if finite:
+                    # Fractional-precision stamp: compare directly against the
+                    # fractional invocation start — no rounding to lose.
+                    return ts < before
             try:
                 # Stamps are UTC ("%Y-%m-%dT%H:%M:%SZ") — calendar.timegm
                 # parses them as UTC; time.mktime would misread them as

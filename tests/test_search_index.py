@@ -657,3 +657,35 @@ def test_tie_band_indexes_prepass_located_but_unindexed_file(fresh_db, tmp_path,
     # The incremental pass must index it despite the prepass-created location.
     search._index_folders(["Acct"], since_watermark=True, max_files=None)
     assert search.search_messages("latearrival-term")["total"] == 1
+
+
+def test_dedup_cross_folder_copy_not_reindexed_or_pending(fresh_db, tmp_path, monkeypatch):
+    """round 19 (codex + agy MUST-FIX): `messages` is deduped by msg_key, so a
+    Gmail message in INBOX + [Gmail].All Mail has ONE row pointing at one
+    folder. The tie-band 'already indexed?' proof resolves via each copy's OWN
+    location mid — so neither copy is re-indexed every pass (no INBOX<->All Mail
+    ping-pong / livelock) and index_status does not false-report it pending."""
+    import os
+
+    from mailpi import maintenance
+
+    root = tmp_path / "Mail"
+    monkeypatch.setattr(search.maildir, "MAILDIR_ROOT", root)
+    monkeypatch.setattr("mailpi.accounts.list_real_account_names", lambda: ["G"])
+    T = 1_700_000_000
+    for folder in ("INBOX", "[Gmail].All Mail"):
+        d = root / "G" / folder / "cur"
+        (root / "G" / folder / "new").mkdir(parents=True, exist_ok=True)
+        p = _write_eml(d, "0.a:2,S", _mk(body="dedup-term", msgid="<dup@x>"))
+        os.utime(p, (T, T))
+    # Pass 1 indexes both copies (one deduped messages row, two locations,
+    # per-folder tie cursors at "0.a").
+    r1 = search._index_folders(["G"], since_watermark=True, max_files=None)
+    assert r1["indexed"] == 2
+    # Pass 2 must re-index NOTHING — each copy proves indexed via its own mid.
+    r2 = search._index_folders(["G"], since_watermark=True, max_files=None)
+    assert r2["indexed"] == 0, "deduped cross-folder copies must not re-index"
+    # ...and index_status must not count the INBOX copy as pending.
+    rep = maintenance.index_status(refresh=True)
+    assert rep["accounts"][0]["inbox_unindexed_estimate"] == 0
+    assert search.search_messages("dedup-term")["total"] == 1

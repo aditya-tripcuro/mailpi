@@ -502,8 +502,9 @@ def _dir_stats(dir_path, account: str, *, newer_than: float = 0.0,
     """One scandir over ONE INBOX subdir: newest file mtime and how many
     files are candidates for "not yet indexed" — newer than that subdir's
     watermark, or AT the watermark but not yet proven processed (inside the
-    tie group, done means message_locations holds the key; past the cursor
-    means the unprocessed tail of a capped group — always PENDING).
+    tie group, done means the key's location resolves to an FTS-indexed
+    `messages` row; past the cursor means the unprocessed tail of a capped
+    group — always PENDING).
     Verification runs AFTER the scandir (no DB connection held during the
     directory walk on SD card)."""
     newest = 0.0
@@ -558,10 +559,12 @@ def _dir_stats(dir_path, account: str, *, newer_than: float = 0.0,
             # proves nothing: keys at/before the tie cursor are done only
             # if the indexer actually INDEXED them (a late arrival with an
             # unindexed key is PENDING); keys past the cursor are the
-            # unprocessed tail of a capped group — always PENDING. Proof is
-            # an FTS-indexed `messages` row, not a `message_locations` row:
-            # prepass writes locations for not-yet-indexed mail, so a location
-            # would falsely read "clean" (matches search._index_folders).
+            # unprocessed tail of a capped group — always PENDING. Proof is an
+            # FTS-indexed `messages` row for the file's IDENTITY, resolved via
+            # the per-folder location's mid (NOT a folder-scoped `messages`
+            # lookup: `messages` is deduped by msg_key, so a Gmail copy in two
+            # folders has ONE row pointing at ONE folder — a folder-scoped probe
+            # would false-PEND the other copy; matches search._index_folders).
             if maildir.message_key(e.name) > tie_key:
                 recent += 1
             elif conn is None:
@@ -569,8 +572,9 @@ def _dir_stats(dir_path, account: str, *, newer_than: float = 0.0,
                 recent += 1  # cannot verify — count, never false-clean
             else:
                 seen = conn.execute(
-                    "SELECT 1 FROM messages WHERE account=?"
-                    " AND disk_folder=? AND maildir_key=?",
+                    "SELECT 1 FROM message_locations l"
+                    " JOIN messages m ON m.mid = l.mid AND m.account = l.account"
+                    " WHERE l.account=? AND l.disk_folder=? AND l.maildir_key=?",
                     (account, "INBOX", maildir.message_key(e.name)),
                 ).fetchone()
                 if seen is None:
@@ -683,7 +687,7 @@ def index_status(*, refresh: bool = False) -> dict:
                 # estimate: INBOX files with mtime above their subdir's
                 # watermark (not an exact unindexed count — flag moves and
                 # re-saves bump mtimes too); tie-band members are
-                # location-verified when present
+                # index-verified (location→messages by mid) when present
                 "inbox_unindexed_estimate": recent,
                 "inbox_newest_file_ts": int(newest_file) if newest_file else None,
                 # non-empty when the INBOX could not be scanned: the estimate

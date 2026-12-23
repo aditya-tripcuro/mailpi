@@ -465,19 +465,27 @@ def _index_folders(
                             # group". VERIFY, don't trust: a file delivered LATER
                             # with the same mtime and a sorting-before key would
                             # otherwise be skipped forever. Proof of processing is
-                            # an FTS-indexed `messages` row — NOT a
-                            # `message_locations` row: prepass creates locations
-                            # for mail it has NOT yet indexed, so a location is no
-                            # proof of searchability (skipping on one would strand
-                            # the late arrival from search). The fallback is safe:
-                            # a missing row only costs one idempotent re-index. A
-                            # permanently-excluded file (no messages row) is
-                            # re-listed and re-excluded at this boundary each pass
-                            # — bounded noise, never lost mail. Indexed by
-                            # idx_messages_loc (repair_index).
+                            # an FTS-indexed `messages` row for THIS copy's
+                            # IDENTITY, resolved via the per-folder location's mid
+                            # — NOT a folder-scoped `messages` lookup (`messages`
+                            # is deduplicated by msg_key, so a Gmail copy filed in
+                            # two folders has ONE row pointing at ONE folder; a
+                            # folder-scoped probe would miss the other copy and
+                            # re-index it every pass, starving later folders) and
+                            # NOT the `message_locations` row alone (prepass
+                            # writes locations for not-yet-indexed mail). A
+                            # prepass-located-but-unindexed file's mid has no
+                            # messages row → not skipped (indexed). An excluded
+                            # file (failed before _upsert_location) has no
+                            # location → re-listed and re-excluded at this
+                            # boundary each pass — bounded noise, never lost mail.
+                            # Uses the location PK + idx_messages_mid.
                             seen = conn.execute(
-                                "SELECT 1 FROM messages WHERE account=?"
-                                " AND disk_folder=? AND maildir_key=?",
+                                "SELECT 1 FROM message_locations l"
+                                " JOIN messages m ON m.mid = l.mid"
+                                " AND m.account = l.account"
+                                " WHERE l.account=? AND l.disk_folder=?"
+                                " AND l.maildir_key=?",
                                 (account, disk_folder, maildir_key),
                             ).fetchone()
                             if seen:
@@ -852,14 +860,12 @@ def prepass(account: str | None = None, *, progress=None) -> dict:
         # (a busy folder followed by a succeeding one) would sweep locations
         # for mail that was never verified on disk — breaking read_by_mid.
         walk_error = False
-        folders_seen = 0
         # Only folders FULLY walked this run are swept: iter_folders omits a
         # folder whose cur/ is missing, so an account-wide sweep would delete
         # locations for mail still in that folder (breaking read_by_mid). The
         # sweep is scoped to this set.
         walked_folders: set[str] = set()
         for disk_folder, folder_dir in maildir.iter_folders(acct):
-            folders_seen += 1
             conn = db.connect()
             try:
                 conn.execute("BEGIN")
@@ -1440,7 +1446,9 @@ def repair_index(*, batch: int = 2000, progress=None) -> dict:
           - idx_messages_arrival_ts: serves windowed queries (MULTI-INDEX OR
             partner of idx_messages_date_ts);
           - idx_messages_account_indexed: covers index_status's
-            MAX(indexed_at) per account.
+            MAX(indexed_at) per account;
+          - idx_messages_mid: read_by_mid + the tie-band "already indexed?"
+            probe (message_locations PK → messages.mid).
         (Verified via EXPLAIN QUERY PLAN: the per-account window shape uses
         the account index prefix + temp-sort, so an (account, arrival_ts)
         composite is NOT built — the planner ignores it. If per-account
@@ -1543,12 +1551,9 @@ def _repair_locked(*, batch: int, progress) -> dict:
             " ON messages(account, indexed_at)"
         )
         conn.execute(
+            # Serves read_by_mid AND the tie-band "already indexed?" probe
+            # (message_locations PK → messages.mid) in _index_folders and
+            # maintenance._dir_stats.
             "CREATE INDEX IF NOT EXISTS idx_messages_mid ON messages(mid)"
-        )
-        conn.execute(
-            # Serves the tie-band "already indexed?" probe in _index_folders and
-            # maintenance._dir_stats (account + disk_folder + maildir_key).
-            "CREATE INDEX IF NOT EXISTS idx_messages_loc"
-            " ON messages(account, disk_folder, maildir_key)"
         )
     return st
