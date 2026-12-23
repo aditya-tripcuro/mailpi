@@ -177,15 +177,19 @@ _symlink_uv_if_needed() {
         return 0
     fi
     if [ -L "${target}" ]; then
-        # Dangling symlink: its target was moved/removed. Drop it so the
-        # code below can relink it.
+        # R4-N1: [ -L ] is true for ANY symlink at target, not just a
+        # dangling one — including a symlink that resolves to a directory
+        # or to a non-executable file. All of those are safe to drop here:
+        # the [ -f ] && [ -x ] check above already resolves symlinks, so if
+        # we got this far the symlink isn't already pointing at a usable
+        # executable file, and relinking it below is always correct.
         run rm -f "${target}"
     elif [ -e "${target}" ]; then
         # Exists but is neither an executable file nor a symlink (e.g. a
         # directory, or a non-executable regular file) — unknown user
         # data. Do not clobber it; fail with a clear conflict error.
         echo "ERROR: ${target} exists but is not an executable file (and not a symlink) — refusing to overwrite. Remove or fix it, then re-run." >&2
-        exit 2
+        exit 4
     fi
     local resolved
     resolved="$(command -v uv 2>/dev/null || true)"

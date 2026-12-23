@@ -464,6 +464,38 @@ def test_dangling_local_bin_uv_symlink_is_repaired(fake_env):
     )
 
 
+@pytest.mark.parametrize("conflict_kind", ["non_exec_file", "directory"])
+def test_conflicting_local_bin_uv_refuses_and_exits_4(fake_env, conflict_kind):
+    """R4-S2: regression test for the conflict/refusal branch of
+    _symlink_uv_if_needed(). A non-executable regular file, or a directory,
+    left at ~/.local/bin/uv is unknown user data that install.sh must not
+    clobber — even though a working `uv` shim is present elsewhere on PATH
+    (the default fake_env fixture) and could otherwise satisfy the relink.
+    This is a conflict/refusal (exit 4 per the documented exit-code
+    taxonomy at the top of install.sh), not a missing-dependency error
+    (exit 2) — the dependency is present, the path is just occupied by
+    something the script can't safely interpret."""
+    local_bin = fake_env.home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    target = local_bin / "uv"
+    if conflict_kind == "non_exec_file":
+        target.write_text("not a uv binary")
+        target.chmod(0o644)
+    else:
+        target.mkdir()
+    before_is_dir = target.is_dir()
+    before_mode = target.stat().st_mode
+
+    result = fake_env.run("--yes", "--no-doctor")
+
+    assert result.returncode == 4, result.stdout + result.stderr
+    assert not target.is_symlink(), "must not have been replaced with a symlink"
+    assert target.is_dir() == before_is_dir, "conflicting path's type must be untouched"
+    assert target.stat().st_mode == before_mode, "conflicting path's mode must be untouched"
+    if conflict_kind == "non_exec_file":
+        assert target.read_text() == "not a uv binary", "conflicting file's contents must be untouched"
+
+
 def test_symlinked_unit_replaced_without_writing_through_link(fake_env):
     """R2-S2(a) / M5 regression: if a destination unit path is a symlink —
     whether it resolves to a real file elsewhere, or is dangling — a

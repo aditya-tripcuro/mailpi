@@ -13,6 +13,16 @@
      and the inbox-shell/pane top offsets that must start below it) reads
      this one variable so they can never drift out of sync. */
   --topnav-h: 49px;
+  /* R4-S1: the bar's actual on-screen height — content box (--topnav-h)
+     PLUS the notch safe-area inset PLUS the 1px border-bottom (.topnav is
+     border-box, see the long comment above .topnav below for why the +1px
+     is needed). Every consumer that needs to start/measure below the bar
+     (.topnav itself, .inbox-shell's height, and the .pane-right/.pane-left
+     drawer top insets) reads this single derived variable instead of
+     re-deriving the same calc() so they can't drift 1px out of sync with
+     each other. Defined in terms of --topnav-h, so the mobile override of
+     --topnav-h to 60px (≤800px breakpoint) flows through automatically. */
+  --topnav-total: calc(var(--topnav-h) + env(safe-area-inset-top) + 1px);
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
 }
 
@@ -230,7 +240,7 @@ body:has(.inbox-shell) { display: block; align-items: initial; }
   display: grid;
   grid-template-columns: 220px 380px 1fr;
   grid-template-rows: 1fr;
-  height: calc(100vh - var(--topnav-h) - env(safe-area-inset-top));
+  height: calc(100vh - var(--topnav-total));
   width: 100%;
   background: var(--bg);
 }
@@ -240,19 +250,22 @@ body:has(.inbox-shell) { display: block; align-items: initial; }
 .pane-mid { display: flex; flex-direction: column; min-height: 0; }
 
 /* Top bar — sticky, search + account switcher + compose + density.
-   Height is the bar's content-box (--topnav-h) PLUS the safe-area inset
-   PLUS 1px: .topnav is border-box with a 1px border-bottom, so without
-   that +1px its content box would be --topnav-h - 1px while .topnav-inner
-   (below) is a full --topnav-h tall, overlapping .topnav-inner's bottom
-   1px onto the border (N2). Combined with the padding-top:
-   env(safe-area-inset-top) rule below (same box-sizing: border-box box),
-   the inset is consumed entirely by padding, so the content box stays
-   exactly --topnav-h tall on a notched device — the two rules are
-   additive, not fighting. On desktop the inset is 0, so this collapses
-   back to the plain --topnav-h + 1px border bar (R2-M2a unchanged).
-   width: 100% so flex-centered bodies (.search-page, .settings-shell,
-   .message-page) don't shrink the bar to content width (SF3). */
-.topnav { position: sticky; top: 0; z-index: 10; width: 100%; height: calc(var(--topnav-h) + env(safe-area-inset-top) + 1px); }
+   Height is --topnav-total: the bar's content-box (--topnav-h) PLUS the
+   safe-area inset PLUS 1px: .topnav is border-box with a 1px
+   border-bottom, so without that +1px its content box would be
+   --topnav-h - 1px while .topnav-inner (below) is a full --topnav-h tall,
+   overlapping .topnav-inner's bottom 1px onto the border (N2). Combined
+   with the padding-top: env(safe-area-inset-top) rule below (same
+   box-sizing: border-box box), the inset is consumed entirely by padding,
+   so the content box stays exactly --topnav-h tall on a notched device —
+   the two rules are additive, not fighting. On desktop the inset is 0, so
+   this collapses back to the plain --topnav-h + 1px border bar (R2-M2a
+   unchanged). width: 100% so flex-centered bodies (.search-page,
+   .settings-shell, .message-page) don't shrink the bar to content width
+   (SF3). R4-S1: reads --topnav-total (not a local calc()) so it can never
+   drift out of sync with .inbox-shell/.pane-right/.pane-left below, which
+   all read the same variable. */
+.topnav { position: sticky; top: 0; z-index: 10; width: 100%; height: var(--topnav-total); }
 .topnav-inner { height: var(--topnav-h); align-items: center; gap: 0.75rem; }
 .topbar-search { flex: 1 1 360px; max-width: 640px; min-width: 180px; display: flex; }
 .topbar-search input {
@@ -430,7 +443,7 @@ body:has(.inbox-shell) { display: block; align-items: initial; }
 @media (max-width: 1100px) {
   .inbox-shell { grid-template-columns: 200px 1fr; }
   .pane-right {
-    position: fixed; inset: calc(var(--topnav-h) + env(safe-area-inset-top)) 0 0 0; z-index: 5;
+    position: fixed; inset: var(--topnav-total) 0 0 0; z-index: 5;
     background: var(--bg); border-left: 1px solid var(--border);
     transform: translateX(100%); transition: transform 180ms ease;
   }
@@ -438,9 +451,9 @@ body:has(.inbox-shell) { display: block; align-items: initial; }
   .pane-right-back { display: block; }
 }
 @media (max-width: 800px) {
-  .inbox-shell { grid-template-columns: 1fr; height: calc(100vh - var(--topnav-h) - env(safe-area-inset-top)); }
+  .inbox-shell { grid-template-columns: 1fr; height: calc(100vh - var(--topnav-total)); }
   .pane-left {
-    position: fixed; inset: calc(var(--topnav-h) + env(safe-area-inset-top)) 0 0 0; width: 240px; z-index: 6;
+    position: fixed; inset: var(--topnav-total) 0 0 0; width: 240px; z-index: 6;
     transform: translateX(-100%); transition: transform 180ms ease;
     background: var(--card); border-right: 1px solid var(--border);
   }
@@ -1437,7 +1450,14 @@ body.body-inbox .app-footer { display: none; }  /* inbox is a 100vh app shell
   /* A1: ≥44px tap targets (WCAG 2.5.5/2.5.8). */
   .topnav .brand { min-height: 44px; display: inline-flex; align-items: center; }
   .topnav .nav-links a { min-height: 44px; display: inline-flex;
-    align-items: center; padding: 0.55rem 0.7rem; }
+    align-items: center; padding: 0 0.7rem; }  /* R4-M1: horizontal-only —
+    vertical padding here grows with root font-size (like .topnav-inner's
+    did, see SF4 above) and at 200% zoom pushes the link taller than the
+    fixed --topnav-h bar, which .topnav-inner's overflow-x:auto then clips
+    vertically (overflow-x non-visible forces overflow-y: auto per spec).
+    align-items: center on the inline-flex link already centers the text
+    without needing vertical padding, so the 44px min-height tap target
+    stays intact and content-only height regardless of zoom. */
   .nav-user .btn-link { min-height: 44px; display: inline-flex;
     align-items: center; white-space: nowrap; }  /* R2-N4: "Log out" can't
     wrap inside the horizontally scrollable mobile bar. */

@@ -107,6 +107,14 @@ def test_sw_source_caching_rules():
     install_src = src[install_idx:fetch_idx]
     fetch_src = src[fetch_idx:]
 
+    # R4-S3: the install handler's precache write is the other independent
+    # cache-write site (the fetch handler's runtime write is pinned below)
+    # — exactly one .put( keeps it from silently growing a second,
+    # unreviewed write path into the precache.
+    assert install_src.count(".put(") == 1, (
+        "exactly one precache cache.put() call is allowed in the install handler"
+    )
+
     for section, name in ((install_src, "install"), (fetch_src, "fetch")):
         assert "resp.ok" in section, (
             f"{name} handler missing the resp.ok safety gate"
@@ -147,6 +155,28 @@ def test_sw_source_caching_rules():
     assert ".put(" not in between, "navigation handling must never cache"
     after_static = fetch_src[static_idx:]
     assert ".put(" in after_static, "the single runtime .put( must live in the /static/ branch"
+
+    # R4-S3: the runtime /static/ write must outlive the response being
+    # returned to the page (R2-S1) — pin that event.waitUntil( actually
+    # wraps the .put( call, not just appears somewhere in the branch.
+    wait_idx = after_static.index("event.waitUntil(")
+    put_idx = after_static.index(".put(")
+    assert wait_idx < put_idx, (
+        "the runtime /static/ cache write must be wrapped in event.waitUntil(...)"
+    )
+
+    # R4-S3/N3: the navigate branch must catch both the fetch failure AND a
+    # rejected caches.match() (e.g. a corrupted cache) — a regression that
+    # drops the second .catch( would let a rejected match() become an
+    # unhandled rejection instead of the synthesized 503.
+    assert between.count(".catch(") >= 2, (
+        "navigate branch must catch both the fetch failure and a rejected caches.match()"
+    )
+    match_catch_src = between[between.rindex(".catch("):]
+    assert 'new Response("offline", { status: 503' in match_catch_src, (
+        "the navigate branch's final .catch( must synthesize the 503 fallback "
+        "for a rejected caches.match()"
+    )
 
 
 def test_base_head_has_pwa_tags(client):
