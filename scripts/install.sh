@@ -165,8 +165,16 @@ ensure_uv() {
 
 _symlink_uv_if_needed() {
     local target="${HOME}/.local/bin/uv"
-    if [ -e "${target}" ] || [ -L "${target}" ]; then
+    # R2-S3: only a RESOLVING target ([ -e ]) means uv is already usable at
+    # this path. A dangling symlink ([ -L ] true, [ -e ] false — its target
+    # was moved/removed) must not short-circuit here: left in place, it
+    # makes mailpi-web.service's `ExecStart=%h/.local/bin/uv` fail with
+    # 203/EXEC. Drop the dangling link so the code below can relink it.
+    if [ -e "${target}" ]; then
         return 0
+    fi
+    if [ -L "${target}" ]; then
+        run rm -f "${target}"
     fi
     local resolved
     resolved="$(command -v uv 2>/dev/null || true)"
@@ -291,7 +299,13 @@ enable_linger() {
 }
 
 wait_health() {
-    local port="${MAILPI_WEB_PORT:-9999}"
+    # R2-S4: mailpi-web.service hardcodes Environment=MAILPI_WEB_PORT=9999
+    # and does NOT inherit this installer shell's environment, so that
+    # Environment= line — not any MAILPI_WEB_PORT the installer happens to
+    # see — is the source of truth for the port the unit actually listens
+    # on. Polling/printing an installer-shell env var here would silently
+    # diverge from it on a fresh install.
+    local port=9999
     local url="http://127.0.0.1:${port}/healthz"
 
     if [ "${DRY_RUN}" -eq 1 ]; then
@@ -320,7 +334,9 @@ print_next_steps() {
     echo
     echo "==== Next steps ===="
 
-    local port="${MAILPI_WEB_PORT:-9999}"
+    # R2-S4: same source-of-truth note as wait_health() above — the unit's
+    # Environment=MAILPI_WEB_PORT=9999 governs, not this shell's env var.
+    local port=9999
     local dnsname=""
     if command -v tailscale >/dev/null 2>&1; then
         dnsname="$(tailscale status --json 2>/dev/null | grep -o '"DNSName":[[:space:]]*"[^"]*"' | head -n1 | cut -d'"' -f4 || true)"
@@ -371,18 +387,33 @@ _parse_args() {
             --dry-run) DRY_RUN=1 ;;
             --yes) ASSUME_YES=1 ;;
             --repo)
-                if [ $# -lt 2 ]; then
+                # R2-N1: reject a missing, empty, or flag-like next token
+                # (e.g. `--repo --yes`, where --yes is swallowed as the
+                # value and --repo silently clones the default REPO).
+                if [ $# -lt 2 ] || [ -z "$2" ]; then
                     echo "ERROR: --repo requires a value" >&2
                     exit 1
                 fi
+                case "$2" in
+                    -*)
+                        echo "ERROR: --repo requires a value, got flag-like '$2'" >&2
+                        exit 1
+                        ;;
+                esac
                 shift
                 REPO="$1"
                 ;;
             --branch)
-                if [ $# -lt 2 ]; then
+                if [ $# -lt 2 ] || [ -z "$2" ]; then
                     echo "ERROR: --branch requires a value" >&2
                     exit 1
                 fi
+                case "$2" in
+                    -*)
+                        echo "ERROR: --branch requires a value, got flag-like '$2'" >&2
+                        exit 1
+                        ;;
+                esac
                 shift
                 BRANCH="$1"
                 ;;

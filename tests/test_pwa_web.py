@@ -61,8 +61,7 @@ def test_sw_served_with_version_and_scope(client):
     assert r.status_code == 200
     assert r.headers["content-type"].startswith("text/javascript")
     body = r.text
-    assert "mailpi-static-" in body
-    assert __version__ in body
+    assert f"mailpi-static-{__version__}" in body
     assert "__MAILPI_VERSION__" not in body
     assert r.headers.get("cache-control") == "no-cache"
 
@@ -109,6 +108,9 @@ def test_sw_source_caching_rules():
     fetch_src = src[fetch_idx:]
 
     for section, name in ((install_src, "install"), (fetch_src, "fetch")):
+        assert "resp.ok" in section, (
+            f"{name} handler missing the resp.ok safety gate"
+        )
         assert 'resp.type === "basic"' in section, (
             f"{name} handler missing the literal resp.type === \"basic\" safety gate"
         )

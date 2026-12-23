@@ -6,6 +6,13 @@
   --error: #ff6b6b;
   --card: #161a23;
   --border: #232838;
+  /* Base topnav content-box height (desktop + tablet). Overridden to a
+     taller value inside the ≤800px breakpoint so the 44px mobile tap
+     targets fit without being clipped — see R2-M2. Every rule that needs
+     the bar's height (the bar itself, its safe-area-aware total height,
+     and the inbox-shell/pane top offsets that must start below it) reads
+     this one variable so they can never drift out of sync. */
+  --topnav-h: 49px;
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
 }
 
@@ -17,6 +24,7 @@ body {
   background: var(--bg);
   color: var(--fg);
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
 }
@@ -222,7 +230,7 @@ body:has(.inbox-shell) { display: block; align-items: initial; }
   display: grid;
   grid-template-columns: 220px 380px 1fr;
   grid-template-rows: 1fr;
-  height: calc(100vh - 49px);
+  height: calc(100vh - var(--topnav-h) - env(safe-area-inset-top));
   width: 100%;
   background: var(--bg);
 }
@@ -231,9 +239,15 @@ body:has(.inbox-shell) { display: block; align-items: initial; }
 .pane-left { background: rgba(255,255,255,0.015); padding: 0.6rem 0.4rem; }
 .pane-mid { display: flex; flex-direction: column; min-height: 0; }
 
-/* Top bar — sticky, search + account switcher + compose + density. */
-.topnav { position: sticky; top: 0; z-index: 10; height: 49px; }
-.topnav-inner { height: 49px; align-items: center; gap: 0.75rem; }
+/* Top bar — sticky, search + account switcher + compose + density.
+   Height is the bar's content-box (--topnav-h) PLUS the safe-area inset;
+   combined with the padding-top: env(safe-area-inset-top) rule below (same
+   box-sizing: border-box box), the inset is consumed entirely by padding,
+   so the content box stays exactly --topnav-h tall on a notched device —
+   the two rules are additive, not fighting. On desktop the inset is 0, so
+   this collapses back to the plain --topnav-h bar (R2-M2a unchanged). */
+.topnav { position: sticky; top: 0; z-index: 10; height: calc(var(--topnav-h) + env(safe-area-inset-top)); }
+.topnav-inner { height: var(--topnav-h); align-items: center; gap: 0.75rem; }
 .topbar-search { flex: 1 1 360px; max-width: 640px; min-width: 180px; display: flex; }
 .topbar-search input {
   width: 100%;
@@ -410,7 +424,7 @@ body:has(.inbox-shell) { display: block; align-items: initial; }
 @media (max-width: 1100px) {
   .inbox-shell { grid-template-columns: 200px 1fr; }
   .pane-right {
-    position: fixed; inset: 49px 0 0 0; z-index: 5;
+    position: fixed; inset: calc(var(--topnav-h) + env(safe-area-inset-top)) 0 0 0; z-index: 5;
     background: var(--bg); border-left: 1px solid var(--border);
     transform: translateX(100%); transition: transform 180ms ease;
   }
@@ -418,9 +432,9 @@ body:has(.inbox-shell) { display: block; align-items: initial; }
   .pane-right-back { display: block; }
 }
 @media (max-width: 800px) {
-  .inbox-shell { grid-template-columns: 1fr; height: calc(100vh - 49px); }
+  .inbox-shell { grid-template-columns: 1fr; height: calc(100vh - var(--topnav-h) - env(safe-area-inset-top)); }
   .pane-left {
-    position: fixed; inset: 49px 0 0 0; width: 240px; z-index: 6;
+    position: fixed; inset: calc(var(--topnav-h) + env(safe-area-inset-top)) 0 0 0; width: 240px; z-index: 6;
     transform: translateX(-100%); transition: transform 180ms ease;
     background: var(--card); border-right: 1px solid var(--border);
   }
@@ -1386,6 +1400,15 @@ body.body-inbox .app-footer { display: none; }  /* inbox is a 100vh app shell
 
 /* ---------- PWA / mobile-nav polish (launch slice) ---------- */
 @media (max-width: 800px) {
+  /* R2-M2c: the base --topnav-h (49px) border-box bar leaves only
+     49 - 16 = 33px of content box once .topnav-inner's 0.5rem (8px) top+
+     bottom padding is subtracted — clipping the 44px tap targets below.
+     Grow the bar to exactly fit a 44px target inside that same padding:
+     44 + 2*8 = 60px. Every consumer (.topnav, .topnav-inner, and the
+     inbox-shell/pane top offsets above that read var(--topnav-h)) picks
+     this up automatically, so nothing here can drift out of sync with
+     the rest of the bar's layout. */
+  :root { --topnav-h: 60px; }
   /* 7 nav links never collapse: make the top bar one scrollable row instead
      of overflowing the viewport. A4: keep a right-edge fade cue since the
      scrollbar is hidden. Do NOT add tabindex to the container. */
@@ -1401,7 +1424,8 @@ body.body-inbox .app-footer { display: none; }  /* inbox is a 100vh app shell
   .topnav .nav-links a { min-height: 44px; display: inline-flex;
     align-items: center; padding: 0.55rem 0.7rem; }
   .nav-user .btn-link { min-height: 44px; display: inline-flex;
-    align-items: center; }
+    align-items: center; white-space: nowrap; }  /* R2-N4: "Log out" can't
+    wrap inside the horizontally scrollable mobile bar. */
   .nav-user .user-name { display: none; }  /* reclaim width */
 }
 /* A2: visible focus rings on touched link/button surfaces (WCAG 2.4.7). */

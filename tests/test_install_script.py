@@ -35,9 +35,11 @@ _CORE_TOOLS = [
     "dirname",
     "grep",
     "head",
+    "id",
     "ln",
     "mkdir",
     "realpath",
+    "rm",
     "sh",
     "sleep",
     "uname",
@@ -431,3 +433,92 @@ exit 0
     assert str(fake_env.home / ".local" / "bin") in sync_calls[0], (
         f"uv sync must resolve via ~/.local/bin on PATH; invocation was: {sync_calls[0]!r}"
     )
+
+
+def test_symlinked_unit_replaced_without_writing_through_link(fake_env):
+    """R2-S2(a) / M5 regression: if a destination unit path is a symlink —
+    whether it resolves to a real file elsewhere, or is dangling — a
+    reinstall must replace the symlink ITSELF with a plain file, never
+    write through the link into whatever (if anything) it points at."""
+    first = fake_env.run("--yes", "--no-doctor")
+    assert first.returncode == 0, first.stdout + first.stderr
+
+    unit_dir = fake_env.unit_dir()
+    target = unit_dir / "mailpi-web.service"
+    canonical = (REPO / "systemd" / "mailpi-web.service").read_bytes()
+
+    # --- Case 1: symlink resolving to a real file OUTSIDE unit_dir. ---
+    external = fake_env.tmp_path / "external-unit-copy.service"
+    external_content = b"# lives outside unit_dir; must stay untouched\n"
+    external.write_bytes(external_content)
+    target.unlink()
+    target.symlink_to(external)
+
+    second = fake_env.run("--yes", "--no-doctor")
+    assert second.returncode == 0, second.stdout + second.stderr
+
+    assert not target.is_symlink(), "destination must be a plain file after reinstall"
+    assert target.read_bytes() == canonical
+    assert external.read_bytes() == external_content, (
+        "the symlink's target was written through — it must be untouched"
+    )
+    bak_candidates = [
+        p for p in unit_dir.iterdir() if p.name.startswith("mailpi-web.service.bak.")
+    ]
+    assert len(bak_candidates) == 1, f"expected exactly one backup, got {bak_candidates}"
+    assert bak_candidates[0].read_bytes() == external_content
+
+    # --- Case 2: a DANGLING symlink (its target doesn't exist at all). ---
+    target.unlink()
+    target.symlink_to(unit_dir / "does-not-exist")
+
+    third = fake_env.run("--yes", "--no-doctor")
+    assert third.returncode == 0, third.stdout + third.stderr
+
+    assert not target.is_symlink(), "dangling symlink must be replaced with a plain file"
+    assert target.read_bytes() == canonical
+
+
+def test_same_second_unit_backups_use_distinct_suffixes(fake_env):
+    """R2-S2(b) / M6 regression: two reinstalls that each modify
+    mailpi-web.service and land in the SAME wall-clock second must produce
+    two distinct backups (.bak.<ts> then .bak.<ts>.1) — neither may clobber
+    the other. `date +%s` is pinned to a fixed value via a shim (placed on
+    fake_env.bin, which precedes the real `date` on PATH) so the collision
+    is deterministic rather than racing the real clock."""
+    first = fake_env.run("--yes", "--no-doctor")
+    assert first.returncode == 0, first.stdout + first.stderr
+
+    unit_dir = fake_env.unit_dir()
+    target = unit_dir / "mailpi-web.service"
+    canonical = (REPO / "systemd" / "mailpi-web.service").read_bytes()
+
+    date_shim = """#!/bin/bash
+echo "$0 $*" >> "$HOME/calls.log"
+echo 1700000000
+"""
+    date_path = fake_env.bin / "date"
+    date_path.write_text(date_shim)
+    date_path.chmod(date_path.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+
+    content_a = b"# corrupted A\n"
+    target.write_bytes(content_a)
+    second = fake_env.run("--yes", "--no-doctor")
+    assert second.returncode == 0, second.stdout + second.stderr
+
+    bak_first = unit_dir / "mailpi-web.service.bak.1700000000"
+    assert bak_first.exists(), "expected a .bak.1700000000 after the first corruption"
+    assert bak_first.read_bytes() == content_a
+    assert target.read_bytes() == canonical
+
+    content_b = b"# corrupted B, a different payload\n"
+    target.write_bytes(content_b)
+    third = fake_env.run("--yes", "--no-doctor")
+    assert third.returncode == 0, third.stdout + third.stderr
+
+    bak_second = unit_dir / "mailpi-web.service.bak.1700000000.1"
+    assert bak_second.exists(), "a same-second collision must fall back to a .N suffix"
+    assert bak_second.read_bytes() == content_b
+    # Neither backup clobbered the other.
+    assert bak_first.read_bytes() == content_a
+    assert target.read_bytes() == canonical

@@ -93,7 +93,17 @@ self.addEventListener("fetch", (event) => {
           // B2: only cache good same-origin 200s — never 404/5xx/opaque/redirects.
           if (resp && resp.ok && resp.type === "basic" && !resp.redirected) {
             const copy = resp.clone();
-            caches.open(CACHE).then((c) => c.put(event.request, copy).catch(() => {}));
+            // R2-S1: the write must outlive the response being returned to
+            // the page, so the worker isn't terminated mid-write; and a
+            // rejection from caches.open() itself (not just the cache
+            // write that follows it) must never become an unhandled
+            // rejection.
+            event.waitUntil(
+              caches
+                .open(CACHE)
+                .then((c) => c.put(event.request, copy).catch(() => {}))
+                .catch(() => {})
+            );
           }
           return resp;
         })

@@ -1,9 +1,9 @@
-"""WP1 branding/legal-metadata tests.
+"""WP1 + WP2 branding/legal-metadata tests.
 
-NOTE: `mailpi/branding.py` does not exist yet (WP2 creates it). These tests
-deliberately do NOT import it — they hardcode the expected literals so the
-suite stays green until WP2 lands. WP2 will append branding-import-based
-tests to this file; keep it appendable (plain module-level test functions).
+`mailpi/branding.py` exists (added in WP2) and is imported directly below;
+the WP2 cases exercise the rendered template surfaces (login/setup/base
+footer) against it. Keep this file appendable (plain module-level test
+functions).
 """
 
 import re
@@ -13,6 +13,20 @@ from pathlib import Path
 from mailpi import __version__, branding
 
 REPO_ROOT = Path(__file__).parents[1]
+
+
+def _assert_h1_has_byline(html: str) -> None:
+    """R2-N2(b): assert the brand byline lives inside the page's <h1>
+    specifically (login.html/setup.html render `<h1>Mailpi <span
+    class="brand-byline">by Tripcuro</span></h1>`), so deleting the byline
+    span from the heading fails this even though the footer's own
+    "Mailpi"/"by Tripcuro" text would otherwise keep an unscoped
+    `in r.text` check green."""
+    m = re.search(r"<h1>(.*?)</h1>", html, re.S)
+    assert m, "page must have an <h1>"
+    h1 = m.group(1)
+    assert "Mailpi" in h1
+    assert "by Tripcuro" in h1
 
 
 def test_license_is_apache2():
@@ -100,16 +114,18 @@ def test_login_and_setup_pages_show_brand(fresh_db):
     with TestClient(app, follow_redirects=False) as c:
         r = c.get("/ui/setup")
         assert r.status_code == 200
-        assert "Mailpi" in r.text
-        assert "by Tripcuro" in r.text
+        # R2-N2(b): scope the byline assertion to the page's <h1> (the
+        # brand-byline span lives there) rather than r.text at large — the
+        # page footer ALSO says "Mailpi"/"by Tripcuro", so an unscoped check
+        # would still pass even if the <h1> byline were deleted.
+        _assert_h1_has_byline(r.text)
 
         # S6: the login page is unauthenticated and renders unconditionally
         # (no session-redirect branch) — fetch it directly rather than just
         # inferring its markup from /ui/setup's shared template.
         login_r = c.get("/ui/login")
         assert login_r.status_code == 200
-        assert "Mailpi" in login_r.text
-        assert "by Tripcuro" in login_r.text
+        _assert_h1_has_byline(login_r.text)
 
         token = r.cookies.get("mailpi_csrf")
         assert token, "csrf cookie must be set"
