@@ -823,3 +823,93 @@ def test_index_status_clock_step_uses_dir_mtime(fresh_db, tmp_path, monkeypatch)
     errs = maintenance.index_status(refresh=True)["accounts"][0]["inbox_scan_errors"]
     assert any("clock stepped backward" in e for e in errs), (
         "dir mtime below watermark must surface the backward clock step")
+
+
+def test_prepass_sweep_scoped_to_walked_folders(fresh_db, tmp_path, monkeypatch):
+    """round 18 (codex MUST-FIX): iter_folders omits a folder whose cur/ is
+    missing; the account sweep must NOT delete that folder's locations. Only
+    folders actually walked are swept."""
+    # Healthy folder: walked clean; its OWN stale location IS swept.
+    _write_eml(_root(tmp_path) / "Acct" / "ZZ" / "cur", "live.z,U=1:2,S",
+               _mk(body="z", msgid="<z@x>"))
+    (_root(tmp_path) / "Acct" / "ZZ" / "new").mkdir(parents=True, exist_ok=True)
+    # 'Gone' has mail (new/) but NO cur/ → iter_folders omits it entirely.
+    (_root(tmp_path) / "Acct" / "Gone" / "new").mkdir(parents=True, exist_ok=True)
+    conn = fresh_db.connect()
+    conn.execute("INSERT INTO message_ids(mid, account, msg_key, created_at)"
+                 " VALUES ('m_gone','Acct','gone@x', strftime('%s','now'))")
+    conn.execute(
+        "INSERT INTO message_locations(account, disk_folder, maildir_key, mid,"
+        " folder, path, seen_at) VALUES ('Acct','Gone','g,U=9','m_gone','Gone',"
+        "'Acct/Gone/new/g,U=9', 1)")
+    conn.execute("INSERT INTO message_ids(mid, account, msg_key, created_at)"
+                 " VALUES ('m_zstale','Acct','zstale@x', strftime('%s','now'))")
+    conn.execute(
+        "INSERT INTO message_locations(account, disk_folder, maildir_key, mid,"
+        " folder, path, seen_at) VALUES ('Acct','ZZ','zs,U=8','m_zstale','ZZ',"
+        "'Acct/ZZ/cur/zs,U=8', 1)")
+    conn.close()
+    monkeypatch.setattr("mailpi.accounts.list_real_account_names", lambda: ["Acct"])
+
+    search.prepass(account="Acct")
+    with fresh_db.get_conn() as conn:
+        gone = conn.execute(
+            "SELECT COUNT(*) FROM message_locations WHERE mid='m_gone'").fetchone()[0]
+        zstale = conn.execute(
+            "SELECT COUNT(*) FROM message_locations WHERE mid='m_zstale'").fetchone()[0]
+    assert gone == 1, "omitted (cur-less) folder's locations must survive the sweep"
+    assert zstale == 0, "walked folder's stale location is still swept"
+
+
+def test_prepass_raises_on_nontransient_db_error_and_skips_sweep(fresh_db, tmp_path, monkeypatch):
+    """round 17 (agy coverage): a non-transient DB error during prepass
+    propagates (loud failure) and never runs the sweep."""
+    import sqlite3
+
+    _write_eml(_root(tmp_path) / "Acct" / "INBOX" / "cur", "n.1,U=1:2,S",
+               _mk(body="n", msgid="<n@x>"))
+    (_root(tmp_path) / "Acct" / "INBOX" / "new").mkdir(parents=True, exist_ok=True)
+    conn = fresh_db.connect()
+    conn.execute("INSERT INTO message_ids(mid, account, msg_key, created_at)"
+                 " VALUES ('m_s','Acct','s@x', strftime('%s','now'))")
+    conn.execute(
+        "INSERT INTO message_locations(account, disk_folder, maildir_key, mid,"
+        " folder, path, seen_at) VALUES ('Acct','INBOX','s,U=9','m_s','INBOX',"
+        "'Acct/INBOX/cur/s,U=9', 1)")
+    conn.close()
+    monkeypatch.setattr("mailpi.accounts.list_real_account_names", lambda: ["Acct"])
+
+    def boom(*a, **k):
+        raise sqlite3.OperationalError("database or disk is full")
+    monkeypatch.setattr(search, "_ensure_identity", boom)
+
+    with pytest.raises(sqlite3.OperationalError):
+        search.prepass(account="Acct")
+    with fresh_db.get_conn() as conn:
+        left = conn.execute(
+            "SELECT COUNT(*) FROM message_locations WHERE mid='m_s'").fetchone()[0]
+    assert left == 1  # sweep never ran
+
+
+def test_prepass_defers_folder_missing_new_subdir(fresh_db, tmp_path, monkeypatch):
+    """round 17 (agy coverage): a folder missing its new/ subdir (strict walk)
+    defers — the account sweep must not run, preserving locations."""
+    _write_eml(_root(tmp_path) / "Acct" / "INBOX" / "cur", "o.1,U=1:2,S",
+               _mk(body="o", msgid="<o@x>"))
+    # NOTE: no INBOX/new → strict iter_messages raises → the folder is deferred.
+    conn = fresh_db.connect()
+    conn.execute("INSERT INTO message_ids(mid, account, msg_key, created_at)"
+                 " VALUES ('m_d','Acct','d@x', strftime('%s','now'))")
+    conn.execute(
+        "INSERT INTO message_locations(account, disk_folder, maildir_key, mid,"
+        " folder, path, seen_at) VALUES ('Acct','INBOX','d,U=9','m_d','INBOX',"
+        "'Acct/INBOX/cur/d,U=9', 1)")
+    conn.close()
+    monkeypatch.setattr("mailpi.accounts.list_real_account_names", lambda: ["Acct"])
+
+    st = search.prepass(account="Acct")
+    assert st["locations_swept"] == 0
+    with fresh_db.get_conn() as conn:
+        left = conn.execute(
+            "SELECT COUNT(*) FROM message_locations WHERE mid='m_d'").fetchone()[0]
+    assert left == 1  # deferred folder → no sweep

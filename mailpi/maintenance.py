@@ -533,8 +533,11 @@ def _dir_stats(dir_path, account: str, *, newer_than: float = 0.0,
         # or deleting/archiving the newest INBOX file (which lowers newest_file
         # but not dir mtime) raises a spurious "clock stepped backward" error.
         dir_mtime = dir_path.stat().st_mtime
-    except OSError:
+    except OSError as exc:
+        # Can't read the dir mtime right after a successful scandir: don't
+        # silently skip the backward-clock-step check — record it.
         dir_mtime = None
+        scan_errors.append(f"{dir_path}: {exc}")
     for e in entries:
         try:
             if not e.is_file():
@@ -553,9 +556,12 @@ def _dir_stats(dir_path, account: str, *, newer_than: float = 0.0,
         elif tie_mt is not None and mt == tie_mt:
             # Inside the watermark's same-mtime group the watermark alone
             # proves nothing: keys at/before the tie cursor are done only
-            # if the indexer actually recorded a location (a late arrival
-            # with an unseen key is PENDING); keys past the cursor are the
-            # unprocessed tail of a capped group — always PENDING.
+            # if the indexer actually INDEXED them (a late arrival with an
+            # unindexed key is PENDING); keys past the cursor are the
+            # unprocessed tail of a capped group — always PENDING. Proof is
+            # an FTS-indexed `messages` row, not a `message_locations` row:
+            # prepass writes locations for not-yet-indexed mail, so a location
+            # would falsely read "clean" (matches search._index_folders).
             if maildir.message_key(e.name) > tie_key:
                 recent += 1
             elif conn is None:
@@ -563,7 +569,7 @@ def _dir_stats(dir_path, account: str, *, newer_than: float = 0.0,
                 recent += 1  # cannot verify — count, never false-clean
             else:
                 seen = conn.execute(
-                    "SELECT 1 FROM message_locations WHERE account=?"
+                    "SELECT 1 FROM messages WHERE account=?"
                     " AND disk_folder=? AND maildir_key=?",
                     (account, "INBOX", maildir.message_key(e.name)),
                 ).fetchone()

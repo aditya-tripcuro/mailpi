@@ -21,6 +21,7 @@ The second arg for `stop` is systemd's $SERVICE_RESULT ("success", "exit-code",
 """
 import calendar
 import json
+import math
 import os
 import sys
 import time
@@ -168,7 +169,10 @@ def _clear_events(names: tuple[str, ...], before: float | None = None) -> None:
             ts = entry.get("ts")
             # bool is an int subclass: a malformed `"ts": true` must NOT be
             # read as the stamp 1 (which would clear a fresh failure marker).
-            if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+            # math.isfinite rejects a hand-corrupted NaN / ±Infinity (a
+            # -Infinity would otherwise satisfy `< before` and clear).
+            if isinstance(ts, (int, float)) and not isinstance(ts, bool) \
+                    and math.isfinite(ts):
                 # Fractional-precision stamp: compare directly against the
                 # fractional invocation start — no rounding to lose.
                 return ts < before

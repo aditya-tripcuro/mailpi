@@ -623,3 +623,37 @@ def test_missing_noninbox_subdir_defers_unit(fresh_db, tmp_path):
                _mk(body="missing-new-term", msgid="<mn@x>"))
     r = search._index_folders(["Acct"], since_watermark=True, max_files=None)
     assert r["deferred"] >= 1  # the missing new/ unit deferred, not skipped
+
+
+def test_tie_band_indexes_prepass_located_but_unindexed_file(fresh_db, tmp_path, monkeypatch):
+    """round 18 (codex MUST-FIX): the tie-band 'already processed' check must be
+    proven by an FTS-indexed `messages` row, NOT a `message_locations` row.
+    prepass creates a location for a not-yet-indexed late arrival sharing the
+    watermark mtime; the next incremental pass must STILL index it (a location
+    is no proof of searchability)."""
+    import os
+
+    root = tmp_path / "Mail"
+    monkeypatch.setattr(search.maildir, "MAILDIR_ROOT", root)
+    inbox = root / "Acct" / "INBOX"
+    (inbox / "new").mkdir(parents=True, exist_ok=True)
+    T = 1_700_000_000
+    for key in ("0.a", "1.a"):
+        p = _write_eml(inbox / "cur", f"{key}:2,S",
+                       _mk(body=f"early-{key}", msgid=f"<{key}@x>"))
+        os.utime(p, (T, T))
+    # First pass indexes both and parks the tie cursor at "1.a" (mtime T).
+    search._index_folders(["Acct"], since_watermark=True, max_files=2)
+
+    # A LATER arrival at the SAME mtime, key sorting BEFORE the cursor.
+    late = _write_eml(inbox / "cur", "0.b:2,S",
+                      _mk(body="latearrival-term", msgid="<0.b@x>"))
+    os.utime(late, (T, T))
+    # prepass records its identity + location but NOT a messages (FTS) row.
+    monkeypatch.setattr("mailpi.accounts.list_real_account_names", lambda: ["Acct"])
+    search.prepass(account="Acct")
+    assert search.search_messages("latearrival-term")["total"] == 0  # not yet indexed
+
+    # The incremental pass must index it despite the prepass-created location.
+    search._index_folders(["Acct"], since_watermark=True, max_files=None)
+    assert search.search_messages("latearrival-term")["total"] == 1

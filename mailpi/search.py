@@ -464,11 +464,19 @@ def _index_folders(
                             # capped pass that stopped inside this same-mtime
                             # group". VERIFY, don't trust: a file delivered LATER
                             # with the same mtime and a sorting-before key would
-                            # otherwise be skipped forever. The message_locations
-                            # PK lookup is instant and only exists for mail this
-                            # indexer has actually seen.
+                            # otherwise be skipped forever. Proof of processing is
+                            # an FTS-indexed `messages` row — NOT a
+                            # `message_locations` row: prepass creates locations
+                            # for mail it has NOT yet indexed, so a location is no
+                            # proof of searchability (skipping on one would strand
+                            # the late arrival from search). The fallback is safe:
+                            # a missing row only costs one idempotent re-index. A
+                            # permanently-excluded file (no messages row) is
+                            # re-listed and re-excluded at this boundary each pass
+                            # — bounded noise, never lost mail. Indexed by
+                            # idx_messages_loc (repair_index).
                             seen = conn.execute(
-                                "SELECT 1 FROM message_locations WHERE account=?"
+                                "SELECT 1 FROM messages WHERE account=?"
                                 " AND disk_folder=? AND maildir_key=?",
                                 (account, disk_folder, maildir_key),
                             ).fetchone()
@@ -529,13 +537,16 @@ def _index_folders(
                             if progress is not None:
                                 progress(indexed, path)
                         # Advance the resume cursor for BOTH indexed and
-                        # permanently-excluded entries: exclusion is terminal,
-                        # so the watermark must move past a corrupt file or
-                        # every later pass re-parses and re-excludes it forever.
-                        # Only `ok` entries grow `pending` (batch sizing /
-                        # rollback accounting); an exclusion's partials flush at
-                        # the next batch or the final COMMIT, which precedes the
-                        # watermark advance below.
+                        # permanently-excluded entries. This suppresses repeated
+                        # re-parsing ONLY once a strictly-newer file advances
+                        # stored_wm past the excluded one: while it remains the
+                        # newest file at mtime == stored_wm, the -1µs re-list band
+                        # still re-reads and re-excludes it each pass (bounded to
+                        # that one corrupt file — never lost mail). Only `ok`
+                        # entries grow `pending` (batch sizing / rollback
+                        # accounting); an exclusion's partials flush at the next
+                        # batch or the final COMMIT, which precedes the watermark
+                        # advance below.
                         last_processed = (maildir_key, mtime)
                         if pending >= batch:
                             conn.execute("COMMIT")
@@ -842,6 +853,11 @@ def prepass(account: str | None = None, *, progress=None) -> dict:
         # for mail that was never verified on disk — breaking read_by_mid.
         walk_error = False
         folders_seen = 0
+        # Only folders FULLY walked this run are swept: iter_folders omits a
+        # folder whose cur/ is missing, so an account-wide sweep would delete
+        # locations for mail still in that folder (breaking read_by_mid). The
+        # sweep is scoped to this set.
+        walked_folders: set[str] = set()
         for disk_folder, folder_dir in maildir.iter_folders(acct):
             folders_seen += 1
             conn = db.connect()
@@ -913,9 +929,18 @@ def prepass(account: str | None = None, *, progress=None) -> dict:
                         conn.execute("BEGIN")
                         pending = 0
                 conn.execute("COMMIT")
+                # Reached only on a complete, error-free walk of this folder:
+                # its stale locations are now eligible for the scoped sweep.
+                walked_folders.add(disk_folder)
             except (sqlite3.OperationalError, OSError) as exc:
                 if conn.in_transaction:
-                    conn.execute("ROLLBACK")
+                    # A ROLLBACK that itself fails (disk full / I/O error) must
+                    # not mask the original exception — swallow it and let the
+                    # root cause propagate (matches _index_folders).
+                    try:
+                        conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
                 walk_error = True
                 if not isinstance(exc, OSError) and not _is_transient_db_error(exc):
                     # A non-transient DB failure (disk full, corruption, schema
@@ -933,19 +958,24 @@ def prepass(account: str | None = None, *, progress=None) -> dict:
                 continue
             finally:
                 conn.close()
-        if not walk_error and folders_seen > 0:
+        if not walk_error and walked_folders:
             # Sweep only after a VERIFIED complete walk (a missing Maildir
             # root yields no folders — sweeping then would break read_by_mid
-            # for every recorded copy in the account). Batched by rowid per
-            # the AGENTS.md delete rule: one unbounded DELETE over 10^5
+            # for every recorded copy in the account), and ONLY within the
+            # folders actually walked: a folder iter_folders omitted (missing
+            # cur/) is never swept, so its locations survive. Batched by rowid
+            # per the AGENTS.md delete rule: one unbounded DELETE over 10^5
             # location rows would hold the write lock for minutes.
+            placeholders = ",".join("?" * len(walked_folders))
+            folder_params = tuple(walked_folders)
             while True:
                 with db.get_conn() as conn:
                     cur = conn.execute(
                         "DELETE FROM message_locations WHERE rowid IN ("
                         "SELECT rowid FROM message_locations WHERE account=?"
+                        f" AND disk_folder IN ({placeholders})"
                         " AND seen_at < ? LIMIT ?)",
-                        (acct, started, batch),
+                        (acct, *folder_params, started, batch),
                     )
                     swept = cur.rowcount or 0
                     st["locations_swept"] += swept
@@ -1514,5 +1544,11 @@ def _repair_locked(*, batch: int, progress) -> dict:
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_mid ON messages(mid)"
+        )
+        conn.execute(
+            # Serves the tie-band "already indexed?" probe in _index_folders and
+            # maintenance._dir_stats (account + disk_folder + maildir_key).
+            "CREATE INDEX IF NOT EXISTS idx_messages_loc"
+            " ON messages(account, disk_folder, maildir_key)"
         )
     return st
