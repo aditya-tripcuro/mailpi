@@ -1,4 +1,4 @@
-// Mailpi service worker. Five routing rules, first match wins (see fetch
+// Mailpi service worker. Six routing rules, first match wins (see fetch
 // handler below). Kept deliberately small and legible — this file is
 // reviewed, not just tested.
 const CACHE = "mailpi-static-__MAILPI_VERSION__";
@@ -33,7 +33,7 @@ self.addEventListener("install", (event) => {
         try {
           const resp = await fetch(url);
           if (resp && resp.ok && resp.type === "basic" && !resp.redirected) {
-            await cache.put(url, resp.clone());
+            await cache.put(url, resp);
           }
         } catch (e) {
           /* ignore — best-effort precache */
@@ -74,12 +74,15 @@ self.addEventListener("fetch", (event) => {
   // Rule 4: navigations are NEVER cached. Network-only with an offline
   // fallback; synthesize a plain-text 503 if the offline page itself isn't
   // in the cache yet (empty precache), so respondWith never sees undefined.
+  // N3: also synthesize it if caches.match() itself REJECTS (e.g. a
+  // corrupted cache), not only when it resolves to undefined.
   if (event.request.mode === "navigate") {
     event.respondWith(
       fetch(event.request).catch(() =>
         caches
           .match("/static/offline.html")
           .then((r) => r || new Response("offline", { status: 503, headers: { "content-type": "text/plain" } }))
+          .catch(() => new Response("offline", { status: 503, headers: { "content-type": "text/plain" } }))
       )
     );
     return;

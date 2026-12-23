@@ -435,6 +435,35 @@ exit 0
     )
 
 
+def test_dangling_local_bin_uv_symlink_is_repaired(fake_env):
+    """SF2: regression test for the R2 dangling-~/.local/bin/uv-symlink
+    repair in _symlink_uv_if_needed(). Even though a working `uv` shim is
+    already on PATH (the default fake_env fixture), a dangling symlink left
+    at ~/.local/bin/uv (its old target moved/removed) must not short-
+    circuit as "already usable" — mailpi-web.service's
+    `ExecStart=%h/.local/bin/uv` needs a resolving executable there. If the
+    repair in install.sh were removed (reverting to a bare `[ -e ]` check,
+    which is false for a dangling symlink, OR skipping the relink
+    entirely), this symlink would either stay dangling or never get
+    created/replaced — this test fails either way."""
+    local_bin = fake_env.home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    target = local_bin / "uv"
+    target.symlink_to(local_bin / "does-not-exist-anymore")
+    assert target.is_symlink() and not target.exists(), "fixture setup: must start as a dangling symlink"
+
+    result = fake_env.run("--yes", "--no-doctor")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    assert target.is_symlink(), "~/.local/bin/uv should still be a symlink after repair"
+    assert target.exists(), "~/.local/bin/uv must no longer be dangling"
+    resolved_shim = fake_env.bin / "uv"
+    assert target.resolve() == resolved_shim.resolve(), (
+        f"expected ~/.local/bin/uv to resolve to the PATH uv shim {resolved_shim}, "
+        f"got {target.resolve()}"
+    )
+
+
 def test_symlinked_unit_replaced_without_writing_through_link(fake_env):
     """R2-S2(a) / M5 regression: if a destination unit path is a symlink —
     whether it resolves to a real file elsewhere, or is dangling — a

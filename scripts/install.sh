@@ -165,16 +165,27 @@ ensure_uv() {
 
 _symlink_uv_if_needed() {
     local target="${HOME}/.local/bin/uv"
-    # R2-S3: only a RESOLVING target ([ -e ]) means uv is already usable at
-    # this path. A dangling symlink ([ -L ] true, [ -e ] false — its target
-    # was moved/removed) must not short-circuit here: left in place, it
-    # makes mailpi-web.service's `ExecStart=%h/.local/bin/uv` fail with
-    # 203/EXEC. Drop the dangling link so the code below can relink it.
-    if [ -e "${target}" ]; then
+    # R3-S1: the unit's `ExecStart=%h/.local/bin/uv` needs an executable
+    # FILE at this path, not merely a path that `[ -e ]` resolves. A
+    # dangling symlink ([ -L ] true, [ -e ] false — its target was moved/
+    # removed) must not short-circuit here, and neither must a directory or
+    # a non-executable file left behind by something else: either would
+    # make mailpi-web.service fail with 203/EXEC even though sync reported
+    # success. Only an executable regular file (symlinks resolved) counts
+    # as already usable.
+    if [ -f "${target}" ] && [ -x "${target}" ]; then
         return 0
     fi
     if [ -L "${target}" ]; then
+        # Dangling symlink: its target was moved/removed. Drop it so the
+        # code below can relink it.
         run rm -f "${target}"
+    elif [ -e "${target}" ]; then
+        # Exists but is neither an executable file nor a symlink (e.g. a
+        # directory, or a non-executable regular file) — unknown user
+        # data. Do not clobber it; fail with a clear conflict error.
+        echo "ERROR: ${target} exists but is not an executable file (and not a symlink) — refusing to overwrite. Remove or fix it, then re-run." >&2
+        exit 2
     fi
     local resolved
     resolved="$(command -v uv 2>/dev/null || true)"

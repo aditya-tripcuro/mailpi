@@ -240,13 +240,19 @@ body:has(.inbox-shell) { display: block; align-items: initial; }
 .pane-mid { display: flex; flex-direction: column; min-height: 0; }
 
 /* Top bar — sticky, search + account switcher + compose + density.
-   Height is the bar's content-box (--topnav-h) PLUS the safe-area inset;
-   combined with the padding-top: env(safe-area-inset-top) rule below (same
-   box-sizing: border-box box), the inset is consumed entirely by padding,
-   so the content box stays exactly --topnav-h tall on a notched device —
-   the two rules are additive, not fighting. On desktop the inset is 0, so
-   this collapses back to the plain --topnav-h bar (R2-M2a unchanged). */
-.topnav { position: sticky; top: 0; z-index: 10; height: calc(var(--topnav-h) + env(safe-area-inset-top)); }
+   Height is the bar's content-box (--topnav-h) PLUS the safe-area inset
+   PLUS 1px: .topnav is border-box with a 1px border-bottom, so without
+   that +1px its content box would be --topnav-h - 1px while .topnav-inner
+   (below) is a full --topnav-h tall, overlapping .topnav-inner's bottom
+   1px onto the border (N2). Combined with the padding-top:
+   env(safe-area-inset-top) rule below (same box-sizing: border-box box),
+   the inset is consumed entirely by padding, so the content box stays
+   exactly --topnav-h tall on a notched device — the two rules are
+   additive, not fighting. On desktop the inset is 0, so this collapses
+   back to the plain --topnav-h + 1px border bar (R2-M2a unchanged).
+   width: 100% so flex-centered bodies (.search-page, .settings-shell,
+   .message-page) don't shrink the bar to content width (SF3). */
+.topnav { position: sticky; top: 0; z-index: 10; width: 100%; height: calc(var(--topnav-h) + env(safe-area-inset-top) + 1px); }
 .topnav-inner { height: var(--topnav-h); align-items: center; gap: 0.75rem; }
 .topbar-search { flex: 1 1 360px; max-width: 640px; min-width: 180px; display: flex; }
 .topbar-search input {
@@ -1407,7 +1413,16 @@ body.body-inbox .app-footer { display: none; }  /* inbox is a 100vh app shell
      44 + 2*8 = 60px. Every consumer (.topnav, .topnav-inner, and the
      inbox-shell/pane top offsets above that read var(--topnav-h)) picks
      this up automatically, so nothing here can drift out of sync with
-     the rest of the bar's layout. */
+     the rest of the bar's layout.
+     SF4: that 44 + 2*8 = 60px arithmetic only holds at the 16px default
+     root font size — .topnav-inner's 0.5rem vertical padding (below) grows
+     with the user's font-size setting, while --topnav-h stays a fixed
+     60px, so at larger root font sizes the content box shrinks below 44px
+     and clips the tap targets. .topnav-inner's height is fixed (not auto)
+     and align-items: center already centers its children without any
+     vertical padding, so zero out the vertical padding here (keep the
+     horizontal padding, needed for the fade/scroll edges) — the content
+     box then stays the full --topnav-h regardless of root font size. */
   :root { --topnav-h: 60px; }
   /* 7 nav links never collapse: make the top bar one scrollable row instead
      of overflowing the viewport. A4: keep a right-edge fade cue since the
@@ -1415,7 +1430,7 @@ body.body-inbox .app-footer { display: none; }  /* inbox is a 100vh app shell
   /* S5b: subtle fade only — never drop below ~65% opacity, so a control
      that ends up under the fade (e.g. Logout, at full scroll) stays legible
      and is never functionally hidden. */
-  .topnav-inner { overflow-x: auto; scrollbar-width: none;
+  .topnav-inner { overflow-x: auto; scrollbar-width: none; padding-block: 0;
     -webkit-mask-image: linear-gradient(to right, #000 92%, rgba(0,0,0,0.65) 100%);
     mask-image: linear-gradient(to right, #000 92%, rgba(0,0,0,0.65) 100%); }
   .topnav-inner::-webkit-scrollbar { display: none; }
