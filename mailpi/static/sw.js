@@ -18,6 +18,8 @@ const PRECACHE_URLS = [
   "/static/icons/icon-512.png",
   "/static/icons/apple-touch-icon.png",
   "/static/icons/favicon-32.png",
+  "/static/icons/icon-maskable-192.png",
+  "/static/icons/icon-maskable-512.png",
 ];
 
 self.addEventListener("install", (event) => {
@@ -29,7 +31,10 @@ self.addEventListener("install", (event) => {
       // all-or-nothing).
       for (const url of PRECACHE_URLS) {
         try {
-          await cache.add(url);
+          const resp = await fetch(url);
+          if (resp && resp.ok && resp.type === "basic" && !resp.redirected) {
+            await cache.put(url, resp.clone());
+          }
         } catch (e) {
           /* ignore — best-effort precache */
         }
@@ -86,9 +91,9 @@ self.addEventListener("fetch", (event) => {
       fetch(event.request)
         .then((resp) => {
           // B2: only cache good same-origin 200s — never 404/5xx/opaque/redirects.
-          if (resp && resp.ok && resp.type === "basic") {
+          if (resp && resp.ok && resp.type === "basic" && !resp.redirected) {
             const copy = resp.clone();
-            caches.open(CACHE).then((c) => c.put(event.request, copy));
+            caches.open(CACHE).then((c) => c.put(event.request, copy).catch(() => {}));
           }
           return resp;
         })

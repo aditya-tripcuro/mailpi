@@ -1389,19 +1389,23 @@ body.body-inbox .app-footer { display: none; }  /* inbox is a 100vh app shell
   /* 7 nav links never collapse: make the top bar one scrollable row instead
      of overflowing the viewport. A4: keep a right-edge fade cue since the
      scrollbar is hidden. Do NOT add tabindex to the container. */
+  /* S5b: subtle fade only — never drop below ~65% opacity, so a control
+     that ends up under the fade (e.g. Logout, at full scroll) stays legible
+     and is never functionally hidden. */
   .topnav-inner { overflow-x: auto; scrollbar-width: none;
-    -webkit-mask-image: linear-gradient(to right, #000 85%, transparent);
-    mask-image: linear-gradient(to right, #000 85%, transparent); }
+    -webkit-mask-image: linear-gradient(to right, #000 92%, rgba(0,0,0,0.65) 100%);
+    mask-image: linear-gradient(to right, #000 92%, rgba(0,0,0,0.65) 100%); }
   .topnav-inner::-webkit-scrollbar { display: none; }
   /* A1: ≥44px tap targets (WCAG 2.5.5/2.5.8). */
+  .topnav .brand { min-height: 44px; display: inline-flex; align-items: center; }
   .topnav .nav-links a { min-height: 44px; display: inline-flex;
     align-items: center; padding: 0.55rem 0.7rem; }
   .nav-user .btn-link { min-height: 44px; display: inline-flex;
     align-items: center; }
   .nav-user .user-name { display: none; }  /* reclaim width */
 }
-/* A2: visible focus rings on touched link surfaces (WCAG 2.4.7). */
-.topnav a:focus-visible, .app-footer a:focus-visible {
+/* A2: visible focus rings on touched link/button surfaces (WCAG 2.4.7). */
+.topnav :is(a, button):focus-visible, .app-footer a:focus-visible {
   outline: 2px solid var(--accent); outline-offset: 2px; }
 /* Installed-app safe areas (iOS notch/home bar in display:standalone). */
 .topnav { padding-top: env(safe-area-inset-top); }

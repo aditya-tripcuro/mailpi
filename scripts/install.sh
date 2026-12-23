@@ -107,6 +107,17 @@ check_deps() {
 }
 
 ensure_uv() {
+    # M4: uv (whether already installed or installed below by the official
+    # installer) commonly lives in ~/.local/bin, which a fresh non-interactive
+    # shell (e.g. a freshly spawned systemd/ssh session) may not have on PATH.
+    # Prepend it unconditionally so every subsequent `run uv ...` call in this
+    # script (notably sync_deps) resolves, regardless of which branch below
+    # is taken.
+    case ":${PATH}:" in
+        *":${HOME}/.local/bin:"*) ;;
+        *) export PATH="${HOME}/.local/bin:${PATH}" ;;
+    esac
+
     if command -v uv >/dev/null 2>&1; then
         _symlink_uv_if_needed
         return 0
@@ -179,7 +190,7 @@ resolve_source() {
         && grep -q '^name = "mailpi"' "${self_dir}/pyproject.toml" 2>/dev/null; then
         local checkout_real install_real
         checkout_real="$(realpath "${self_dir}")"
-        if [ -e "${install_dir}" ]; then
+        if [ -e "${install_dir}" ] || [ -L "${install_dir}" ]; then
             install_real="$(realpath "${install_dir}" 2>/dev/null || echo "${install_dir}")"
         else
             install_real=""
@@ -188,7 +199,7 @@ resolve_source() {
         if [ -n "${install_real}" ] && [ "${checkout_real}" = "${install_real}" ]; then
             echo "Using checkout at ${checkout_real} (already ${install_dir})."
             return 0
-        elif [ ! -e "${install_dir}" ]; then
+        elif ! { [ -e "${install_dir}" ] || [ -L "${install_dir}" ]; }; then
             run ln -s "${checkout_real}" "${install_dir}"
             return 0
         else
@@ -205,12 +216,12 @@ resolve_source() {
         && grep -q '^name = "mailpi"' "${install_dir}/pyproject.toml" 2>/dev/null; then
         echo "Reusing existing checkout at ${install_dir}."
         return 0
-    elif [ -e "${install_dir}" ]; then
+    elif [ -e "${install_dir}" ] || [ -L "${install_dir}" ]; then
         echo "ERROR: ${install_dir} already exists and is not a Mailpi checkout." >&2
         echo "Move or remove it, or symlink it to a Mailpi checkout, and re-run." >&2
         exit 4
     else
-        run git clone --branch "${BRANCH}" "${REPO}" "${install_dir}"
+        run git clone --branch "${BRANCH}" -- "${REPO}" "${install_dir}"
     fi
 }
 
@@ -236,9 +247,27 @@ install_units() {
         if [ -f "${dst}" ] && cmp -s "${src}" "${dst}"; then
             echo "${unit}: up to date"
         elif [ -f "${dst}" ]; then
-            run cp "${dst}" "${dst}.bak.$(date +%s)"
+            # M6: find the first free .bak.<ts>[.N] name so a rerun within the
+            # same second never clobbers a prior backup.
+            local ts backup n
+            ts="$(date +%s)"
+            backup="${dst}.bak.${ts}"
+            n=0
+            while [ -e "${backup}" ] || [ -L "${backup}" ]; do
+                n=$((n + 1))
+                backup="${dst}.bak.${ts}.${n}"
+            done
+            run cp "${dst}" "${backup}"
+            # M5: never write through a symlink — if dst is a symlink, drop
+            # the link itself before copying the real file into place.
+            if [ -L "${dst}" ]; then
+                run rm -f "${dst}"
+            fi
             run cp "${src}" "${dst}"
         else
+            if [ -L "${dst}" ]; then
+                run rm -f "${dst}"
+            fi
             run cp "${src}" "${dst}"
         fi
     done
@@ -254,9 +283,10 @@ enable_units() {
 }
 
 enable_linger() {
-    if ! run loginctl enable-linger "${USER}"; then
+    local target_user="${USER:-$(id -un)}"
+    if ! run loginctl enable-linger "${target_user}"; then
         echo "WARN: could not enable linger automatically (some polkit configs require auth)." >&2
-        echo "      Run manually: loginctl enable-linger ${USER}" >&2
+        echo "      Run manually: loginctl enable-linger ${target_user}" >&2
     fi
 }
 
@@ -290,27 +320,28 @@ print_next_steps() {
     echo
     echo "==== Next steps ===="
 
+    local port="${MAILPI_WEB_PORT:-9999}"
     local dnsname=""
     if command -v tailscale >/dev/null 2>&1; then
-        dnsname="$(tailscale status --json 2>/dev/null | grep -o '"DNSName":"[^"]*"' | head -n1 | cut -d'"' -f4 || true)"
+        dnsname="$(tailscale status --json 2>/dev/null | grep -o '"DNSName":[[:space:]]*"[^"]*"' | head -n1 | cut -d'"' -f4 || true)"
     fi
 
     if [ -n "${dnsname}" ]; then
         local magicdns="${dnsname%.}"
         echo "Expose Mailpi over your tailnet:"
-        echo "  tailscale serve --bg --https=443 http://127.0.0.1:9999"
+        echo "  tailscale serve --bg --https=443 http://127.0.0.1:${port}"
         echo "Then open: https://${magicdns}/ui/setup"
     elif command -v tailscale >/dev/null 2>&1; then
         echo "Tailscale is installed but not logged in / has no DNSName yet (run 'tailscale up')."
         echo "Until then, use a loopback SSH tunnel from another machine:"
-        echo "  ssh -L 9999:127.0.0.1:9999 <pi>"
-        echo "  then open: http://127.0.0.1:9999/ui/setup"
+        echo "  ssh -L ${port}:127.0.0.1:${port} <pi>"
+        echo "  then open: http://127.0.0.1:${port}/ui/setup"
     else
         echo "Tailscale not detected. Install it for remote/mobile access:"
         echo "  https://tailscale.com/download"
         echo "Until then, use a loopback SSH tunnel from another machine:"
-        echo "  ssh -L 9999:127.0.0.1:9999 <pi>"
-        echo "  then open: http://127.0.0.1:9999/ui/setup"
+        echo "  ssh -L ${port}:127.0.0.1:${port} <pi>"
+        echo "  then open: http://127.0.0.1:${port}/ui/setup"
     fi
 
     echo
@@ -339,8 +370,22 @@ _parse_args() {
         case "$1" in
             --dry-run) DRY_RUN=1 ;;
             --yes) ASSUME_YES=1 ;;
-            --repo) shift; REPO="${1:-}" ;;
-            --branch) shift; BRANCH="${1:-}" ;;
+            --repo)
+                if [ $# -lt 2 ]; then
+                    echo "ERROR: --repo requires a value" >&2
+                    exit 1
+                fi
+                shift
+                REPO="$1"
+                ;;
+            --branch)
+                if [ $# -lt 2 ]; then
+                    echo "ERROR: --branch requires a value" >&2
+                    exit 1
+                fi
+                shift
+                BRANCH="$1"
+                ;;
             --no-doctor) NO_DOCTOR=1 ;;
             *)
                 echo "ERROR: unknown argument: $1" >&2

@@ -39,6 +39,9 @@ Key properties:
 curl -fsSL https://raw.githubusercontent.com/tripcuro/mailpi/main/scripts/install.sh | bash
 ```
 
+If stdin/tty is non-interactive (CI, cron, `ssh host cmd`), add `--yes` so the
+installer can auto-accept installing `uv`: `... | bash -s -- --yes`.
+
 Prefer to read it first (recommended):
 
 ```bash
@@ -273,7 +276,7 @@ unindexed message is invisible to every search path.
 
 1. **Mint a token** (read scope covers triage/search):
    ```bash
-   bin/mailpi-token mint my-agent read
+   bin/mailpi-token mint my-agent --scope read
    ```
    Or use the single-use, 24h bootstrap token written on first boot at
    `~/.local/share/mailpi/bootstrap-token`.
@@ -307,7 +310,7 @@ Full token-security details, scopes, and the complete tool list are in the
 ## MCP server (Claude Code, Codex, Cursor, …)
 
 ```bash
-bin/mailpi-token mint claude-code-read read     # plaintext shown once
+bin/mailpi-token mint claude-code-read --scope read     # plaintext shown once
 
 # Same host as the Pi (recommended — no token in client configs):
 echo '<token>' > ~/.config/mailpi/agent.token && chmod 600 ~/.config/mailpi/agent.token

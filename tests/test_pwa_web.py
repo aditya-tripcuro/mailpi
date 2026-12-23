@@ -83,8 +83,9 @@ def test_pwa_endpoints_exempt_from_setup_redirect(client):
 
 
 def test_sw_source_caching_rules():
-    # B2 tripwire: read the real source (not a route) so this test still
-    # catches regressions even if the route's substitution logic changes.
+    # B2/M2/M3 tripwire: read the real source (not a route) so this test
+    # still catches regressions even if the route's substitution logic
+    # changes.
     src = (STATIC_DIR / "sw.js").read_text(encoding="utf-8")
     for needle in (
         '"/api/"',
@@ -97,18 +98,53 @@ def test_sw_source_caching_rules():
     ):
         assert needle in src, f"missing required substring: {needle!r}"
 
-    assert src.count(".put(") == 1, "exactly one cache.put() call is allowed"
+    # Split into the install handler (precache write) and the fetch handler
+    # (runtime /static/ write) so the two independent cache-write sites are
+    # each checked against the full cache-safety contract — conflating them
+    # would hide a regression in either one.
+    install_idx = src.index('addEventListener("install"')
+    fetch_idx = src.index('addEventListener("fetch"')
+    assert install_idx < fetch_idx, "install handler must precede the fetch handler"
+    install_src = src[install_idx:fetch_idx]
+    fetch_src = src[fetch_idx:]
 
-    # Locate the navigate branch and the static branch; confirm the single
-    # .put( call is in the static branch, and the navigate branch (the text
-    # strictly between the two markers) contains no .put( call at all.
-    nav_idx = src.index('mode === "navigate"')
-    static_idx = src.index('pathname.startsWith("/static/")')
-    assert nav_idx < static_idx, "navigate branch must precede the /static/ branch"
-    between = src[nav_idx:static_idx]
+    for section, name in ((install_src, "install"), (fetch_src, "fetch")):
+        assert 'resp.type === "basic"' in section, (
+            f"{name} handler missing the literal resp.type === \"basic\" safety gate"
+        )
+        assert "!resp.redirected" in section, (
+            f"{name} handler missing the !resp.redirected safety gate"
+        )
+
+    # M3: the navigate branch's offline fallback must never resolve to
+    # undefined — a synthesized 503 stands in when the offline page itself
+    # isn't in the cache yet.
+    assert 'new Response("offline", { status: 503' in src, (
+        "missing synthesized 503 offline fallback for an uncached offline.html"
+    )
+
+    assert fetch_src.count(".put(") == 1, (
+        "exactly one runtime cache.put() call is allowed in the fetch handler"
+    )
+
+    # Branch ORDER inside the fetch handler: the api/internal guard must run
+    # before the navigate branch, which must run before the /static/ branch.
+    # A regression that reorders these could let an API response leak into
+    # the static cache, or let navigate bypass the guard.
+    api_idx = fetch_src.index('pathname.startsWith("/api/")')
+    nav_idx = fetch_src.index('mode === "navigate"')
+    static_idx = fetch_src.index('pathname.startsWith("/static/")')
+    assert api_idx < nav_idx < static_idx, (
+        "branch order must be: api/internal guard, then navigate, then /static/"
+    )
+
+    # The single runtime .put( call must live in the /static/ branch, and
+    # the navigate branch (the text strictly between the two markers) must
+    # contain no .put( call at all.
+    between = fetch_src[nav_idx:static_idx]
     assert ".put(" not in between, "navigation handling must never cache"
-    after_static = src[static_idx:]
-    assert ".put(" in after_static, "the single .put( must live in the /static/ branch"
+    after_static = fetch_src[static_idx:]
+    assert ".put(" in after_static, "the single runtime .put( must live in the /static/ branch"
 
 
 def test_base_head_has_pwa_tags(client):

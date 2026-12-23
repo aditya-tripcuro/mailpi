@@ -77,16 +77,16 @@ mcp_servers:
 ```
 
 (Keep the existing entry's working parts; the changes are the env var and —
-if the checkout path matters — pointing at `mailpi-live`, since that is what
-deploys land in.)
+if the checkout path matters — pointing at `~/mailpi`, since that is where
+installs land.)
 
 Token provisioning on the Pi, before applying this skill update:
 
 ```bash
-bin/mailpi-token mint hermes-read read        # triage (this skill)
-bin/mailpi-token mint hermes-write write      # only if a job must send/flag/move
-bin/mailpi-token mint claude-code-read read   # Claude Code on the Pi
-bin/mailpi-token mint zcode-read read         # ZCode registration
+bin/mailpi-token mint hermes-read --scope read        # triage (this skill)
+bin/mailpi-token mint hermes-write --scope write      # only if a job must send/flag/move
+bin/mailpi-token mint claude-code-read --scope read   # Claude Code on the Pi
+bin/mailpi-token mint zcode-read --scope read         # ZCode registration
 ```
 
 ## Live verification checklist (run BEFORE applying)

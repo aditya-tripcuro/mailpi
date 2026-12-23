@@ -7,6 +7,7 @@ real enforcement that the script never writes outside of its single `run()`
 chokepoint and never executes anything past a truncated download.
 """
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -26,6 +27,7 @@ BASH = shutil.which("bash") or "/bin/bash"
 # contains the real mbsync etc., defeating the "missing" simulation.
 _CORE_TOOLS = [
     "cat",
+    "chmod",
     "cmp",
     "cp",
     "cut",
@@ -36,6 +38,7 @@ _CORE_TOOLS = [
     "ln",
     "mkdir",
     "realpath",
+    "sh",
     "sleep",
     "uname",
 ]
@@ -181,6 +184,30 @@ def test_truncation_is_safe(fake_env):
     assert calls == ""
 
 
+# M10: calls.log records EVERY invocation of a shimmed binary, regardless of
+# whether it went through run() (the single write chokepoint, which no-ops
+# under --dry-run). A handful of read-only env/dependency probes
+# deliberately bypass run() and execute for real even under --dry-run (see
+# install.sh's own doc comment); everything else reaching calls.log under
+# --dry-run is a bug.
+_DRY_RUN_ALLOWED_CALLS = (
+    re.compile(r"/systemctl --user show-environment$"),
+    re.compile(r"/tailscale status(\s+--json)?$"),
+    re.compile(r"/command -v\b"),
+)
+
+_WRITE_CLASS_SUBSTRINGS = (
+    "cp ",
+    "mkdir",
+    "ln -s",
+    "enable --now",
+    "daemon-reload",
+    "enable-linger",
+    "uv sync",
+    "git clone",
+)
+
+
 def test_dry_run_writes_nothing(fake_env):
     result = fake_env.run("--dry-run", "--yes")
     assert result.returncode == 0, result.stdout + result.stderr
@@ -192,6 +219,22 @@ def test_dry_run_writes_nothing(fake_env):
     assert "DRY-RUN:" in out
     assert "Mailpi by Tripcuro" in out
     assert "Next steps" in out
+
+    # The real enforcement: a mutating command that bypasses run() must
+    # still show up here and must fail the test, even though stdout alone
+    # (checked above) would look identical either way.
+    calls = fake_env.calls_log()
+    lines = [l for l in calls.splitlines() if l.strip()]
+    assert lines, "expected at least the read-only env/dep probes to run"
+    for line in lines:
+        assert any(pat.search(line) for pat in _DRY_RUN_ALLOWED_CALLS), (
+            f"--dry-run executed a command not on the read-only allowlist: {line!r}\n"
+            f"full calls.log:\n{calls}"
+        )
+        for marker in _WRITE_CLASS_SUBSTRINGS:
+            assert marker not in line, (
+                f"--dry-run executed a write-class command ({marker!r} found in {line!r})"
+            )
 
 
 def test_install_copies_units_and_enables(fake_env):
@@ -286,3 +329,105 @@ def test_missing_mbsync_exits_2(fake_env):
     combined = result.stdout + result.stderr
     assert "isync" in combined
     assert "sudo apt install" in combined
+
+
+def test_fresh_clone_installs_correct_unit_paths(fake_env):
+    """S7(a): regression test for M1. On a genuine fresh-clone install (no
+    pre-existing ~/mailpi, AND BASH_SOURCE unusable so resolve_source cannot
+    take the "symlink my own checkout" shortcut — it must go through the
+    real `git clone` branch), the installed mailpi-index.service must
+    reference %h/mailpi/, never the %h/mailpi-live/ outlier that broke the
+    index timer (203/EXEC) on every fresh install."""
+    git_shim = f"""#!/bin/bash
+echo "$0 $*" >> "$HOME/calls.log"
+if [ "$1" = "clone" ]; then
+    shift
+    while [ "$1" != "--" ]; do shift; done
+    shift
+    repo="$1"
+    dest="$2"
+    mkdir -p "$dest"
+    cp -r "{REPO}/systemd" "$dest/systemd"
+    cp "{REPO}/pyproject.toml" "$dest/pyproject.toml"
+fi
+exit 0
+"""
+    git_path = fake_env.bin / "git"
+    git_path.write_text(git_shim)
+    git_path.chmod(
+        git_path.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH
+    )
+
+    # Invoke via `bash -c "$(cat script)"` so BASH_SOURCE is unusable —
+    # resolve_source must fall into the curl-piped branch, and since
+    # ~/mailpi does not exist, that branch's only option is `git clone`.
+    script_text = SCRIPT.read_text()
+    result = subprocess.run(
+        [BASH, "-c", script_text, "install.sh", "--yes", "--no-doctor"],
+        env=fake_env.env,
+        cwd=str(REPO),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    calls = fake_env.calls_log()
+    assert "clone" in calls, f"the fresh-clone path must actually invoke git clone; calls.log:\n{calls}"
+
+    installed = fake_env.unit_dir() / "mailpi-index.service"
+    assert installed.exists(), "mailpi-index.service must be installed"
+    text = installed.read_text()
+    assert "%h/mailpi/" in text
+    assert "%h/mailpi-live/" not in text
+
+
+def test_uv_absent_flow_reaches_uv_sync_via_local_bin(fake_env):
+    """S7(b): regression test for M4. With no `uv` anywhere on PATH, the
+    official installer (shimmed here to behave like the real
+    astral.sh/uv/install.sh — it writes a usable binary straight to
+    ~/.local/bin/uv) runs, and the rest of the script — notably
+    sync_deps()'s `uv sync` — must still resolve that binary even though
+    ~/.local/bin was never on PATH to begin with."""
+    fake_env.remove_shim("uv")
+
+    curl_shim = """#!/bin/bash
+echo "$0 $*" >> "$HOME/calls.log"
+case "$*" in
+  *astral.sh/uv/install.sh*)
+    cat <<'INSTALLER_EOF'
+mkdir -p "$HOME/.local/bin"
+cat > "$HOME/.local/bin/uv" <<'UV_EOF'
+#!/bin/bash
+echo "UV_INVOKED $0 $* PATH=$PATH" >> "$HOME/calls.log"
+exit 0
+UV_EOF
+chmod +x "$HOME/.local/bin/uv"
+INSTALLER_EOF
+    ;;
+  *)
+    echo '{"ok":true}'
+    ;;
+esac
+exit 0
+"""
+    curl_path = fake_env.bin / "curl"
+    curl_path.write_text(curl_shim)
+    curl_path.chmod(
+        curl_path.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH
+    )
+
+    result = fake_env.run("--yes", "--no-doctor")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    installed_uv = fake_env.home / ".local" / "bin" / "uv"
+    assert installed_uv.exists(), "the (shimmed) official installer must write ~/.local/bin/uv"
+
+    calls = fake_env.calls_log()
+    uv_invocations = [l for l in calls.splitlines() if l.startswith("UV_INVOKED")]
+    assert uv_invocations, f"uv sync must have reached the ~/.local/bin/uv binary; calls.log:\n{calls}"
+    sync_calls = [l for l in uv_invocations if " sync " in l or l.endswith(" sync")]
+    assert sync_calls, f"expected a `uv sync` invocation; got:\n{uv_invocations}"
+    assert str(fake_env.home / ".local" / "bin") in sync_calls[0], (
+        f"uv sync must resolve via ~/.local/bin on PATH; invocation was: {sync_calls[0]!r}"
+    )

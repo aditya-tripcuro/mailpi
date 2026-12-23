@@ -10,7 +10,7 @@ Type=oneshot
 # worker takes. Wrapping it in flock(1) too would double-lock the same file
 # from one process (separate open file descriptions conflict) and the timer
 # would skip every run. Add -v for visibility if debugging.
-ExecStart=%h/mailpi-live/bin/mailpi-index --run-once
+ExecStart=%h/mailpi/bin/mailpi-index --run-once
 Nice=10
 IOSchedulingClass=idle
 TimeoutStartSec=900

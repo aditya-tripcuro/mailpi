@@ -10,7 +10,7 @@ import re
 import tomllib
 from pathlib import Path
 
-from mailpi import branding
+from mailpi import __version__, branding
 
 REPO_ROOT = Path(__file__).parents[1]
 
@@ -103,6 +103,14 @@ def test_login_and_setup_pages_show_brand(fresh_db):
         assert "Mailpi" in r.text
         assert "by Tripcuro" in r.text
 
+        # S6: the login page is unauthenticated and renders unconditionally
+        # (no session-redirect branch) — fetch it directly rather than just
+        # inferring its markup from /ui/setup's shared template.
+        login_r = c.get("/ui/login")
+        assert login_r.status_code == 200
+        assert "Mailpi" in login_r.text
+        assert "by Tripcuro" in login_r.text
+
         token = r.cookies.get("mailpi_csrf")
         assert token, "csrf cookie must be set"
         c.cookies.set("mailpi_csrf", token)
@@ -122,7 +130,7 @@ def test_login_and_setup_pages_show_brand(fresh_db):
         r = c.get("/ui/inbox")
         assert r.status_code == 200
         assert "Mailpi by Tripcuro" in r.text
-        assert "v0.1.0" in r.text
+        assert f"v{__version__}" in r.text
 
 
 def test_readme_title_branded():
