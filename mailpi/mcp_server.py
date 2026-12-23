@@ -480,8 +480,6 @@ def delete_entity(name: str) -> dict:
 def health() -> dict:
     """Workstation health: version, uptime, per-account sync status, DB size
     and fragmentation, disk free, webhook queue depth, LLM spend today."""
-    import time as _time
-
     from mailpi import __version__, accounts, maintenance
 
     out: dict = {"ok": True, "version": __version__}

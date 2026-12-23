@@ -466,11 +466,6 @@ def _index_folders(
                             if seen:
                                 continue
 
-                        def _resume_before_i():
-                            """The entry at i was NOT processed: roll the resume
-                            point back to the last committed boundary."""
-                            return (entries[i - 1][0], entries[i - 1][2]) if i > 0 else None
-
                         try:
                             # SAVEPOINT: index_message writes identity/location
                             # BEFORE the messages row, so a mid-write failure
@@ -824,16 +819,20 @@ def prepass(account: str | None = None, *, progress=None) -> dict:
         "locations_swept": 0, "paths_relativized": 0, "errors": 0,
     }
     for acct in names:
-        walked_all = False  # stays False for a missing/unavailable Maildir
+        # Sticky error flag: ANY unreadable entry/busy folder during the walk
+        # suppresses this account's stale-location sweep. Resetting per folder
+        # (a busy folder followed by a succeeding one) would sweep locations
+        # for mail that was never verified on disk — breaking read_by_mid.
+        walk_error = False
         folders_seen = 0
         for disk_folder, folder_dir in maildir.iter_folders(acct):
             folders_seen += 1
-            walked_all = True
             conn = db.connect()
             try:
                 conn.execute("BEGIN")
                 pending = 0
-                for maildir_key, path, _mtime in maildir.iter_messages(folder_dir):
+                for maildir_key, path, _mtime in maildir.iter_messages(
+                        folder_dir, strict_mtime=True):
                     st["files"] += 1
                     rel = maildir.rel_path(path)
                     have = conn.execute(
@@ -890,18 +889,22 @@ def prepass(account: str | None = None, *, progress=None) -> dict:
                         conn.execute("BEGIN")
                         pending = 0
                 conn.execute("COMMIT")
-            except sqlite3.OperationalError as exc:
+            except (sqlite3.OperationalError, OSError) as exc:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK")
-                if not _is_transient_db_error(exc):
-                    raise
-                # Busy: keep what committed; this account is not fully walked,
-                # so its stale locations are not swept this run.
+                walk_error = True
+                if isinstance(exc, OSError) or not _is_transient_db_error(exc):
+                    # Unreadable entry/dir (strict iteration raises): keep
+                    # what committed, but this account is not fully walked —
+                    # its stale locations are not swept this run.
+                    log.warning("prepass: %s/%s unreadable, will resume next"
+                                " run: %s", acct, disk_folder, exc)
+                    continue
                 log.warning("prepass: %s/%s busy, will resume next run: %s", acct, disk_folder, exc)
                 walked_all = False
             finally:
                 conn.close()
-        if walked_all and folders_seen > 0:
+        if not walk_error and folders_seen > 0:
             # Sweep only after a VERIFIED complete walk (a missing Maildir
             # root yields no folders — sweeping then would break read_by_mid
             # for every recorded copy in the account). Batched by rowid per
@@ -1383,13 +1386,11 @@ def repair_index(*, batch: int = 2000, progress=None) -> dict:
         the account index prefix + temp-sort, so an (account, arrival_ts)
         composite is NOT built — the planner ignores it. If per-account
         windowed listings prove slow on the live store, run ANALYZE (or add
-        idx_messages_account_arrival) and re-check EXPLAIN QUERY PLAN.)
+        idx_messages_account_arrival) and re-check EXPLAIN QUERY PLAN — on
+        an empty/un-ANALYZEd DB the planner prefers the account index.)
         The CREATE INDEXes hold SQLite's write lock for their duration
         (concurrent WRITERS can hit busy_timeout; readers stay fine under
-        WAL), so run this soon after deploying, off-peak. If per-account
-        windowed listings prove slow on the live store, run ANALYZE (or add
-        idx_messages_account_arrival) and re-check EXPLAIN QUERY PLAN — on
-        an empty/un-ANALYZEd DB the planner prefers the account index.
+        WAL), so run this soon after deploying, off-peak.
     """
     import fcntl
 

@@ -99,7 +99,11 @@ def _write_marker(event: str, error: str) -> None:
                     "at": prev.get("at"), "error": prev.get("error"),
                     "base_url": prev.get("base_url"),
                 }
-        events[event] = {"at": now, "error": error[:500], "base_url": _base_url()}
+        # "ts" carries float precision so same-second resolution compares
+        # against the fractional invocation start directly; entries with only
+        # the legacy whole-second "at" take the int() path in _resolved.
+        events[event] = {"at": now, "ts": time.time(),
+                         "error": error[:500], "base_url": _base_url()}
         payload = json.dumps({"at": now, "events": events})
         p = _marker_path()
         tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
@@ -131,6 +135,7 @@ def _clear_events(names: tuple[str, ...], before: float | None = None) -> None:
     if not _marker_path().exists():
         return  # nothing to resolve — no lock file churn
     lock = None
+    tmp = None
     try:
         lock = _marker_lock()
         prev = _read_marker()
@@ -160,6 +165,11 @@ def _clear_events(names: tuple[str, ...], before: float | None = None) -> None:
             entry = events[name]
             if not isinstance(entry, dict):
                 return True
+            ts = entry.get("ts")
+            if isinstance(ts, (int, float)):
+                # Fractional-precision stamp: compare directly against the
+                # fractional invocation start — no rounding to lose.
+                return ts < before
             try:
                 # Stamps are UTC ("%Y-%m-%dT%H:%M:%SZ") — calendar.timegm
                 # parses them as UTC; time.mktime would misread them as
@@ -185,7 +195,11 @@ def _clear_events(names: tuple[str, ...], before: float | None = None) -> None:
         else:
             _marker_path().unlink()
     except OSError:
-        pass
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
     finally:
         if lock is not None:
             try:

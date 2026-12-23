@@ -620,18 +620,11 @@ def index_status(*, refresh: bool = False) -> dict:
     else:
         per_account = []
         for name in accounts_mod.list_real_account_names():
-            # Per-ACCOUNT, per-SUBDIR watermarks: a global max across
-            # accounts/folders would let one current folder mask another
-            # account's stalled INBOX (estimate silently 0); cur/ and new/
-            # advance independently (round-13 per-subdir indexer).
-            with db.get_conn() as conn:
-                wm_raw = db.get_setting(
-                    conn, f"search_scan_ts:{name}:INBOX")
-                tie_raw = db.get_setting(
-                    conn, f"search_scan_ts:{name}:INBOX:tie")
-            _ = wm_raw, tie_raw  # legacy keys kept only for reference
-            # Per-SUBDIR watermarks (cur/ and new/ advance independently —
-            # the indexer writes one watermark per subdir).
+            # Per-SUBDIR watermarks: a global max across accounts/folders
+            # would let one current folder mask another account's stalled
+            # INBOX (estimate silently 0); cur/ and new/ advance
+            # independently (round-13 per-subdir indexer — one watermark
+            # per subdir, no legacy global key is read).
             recent = 0
             newest_file = 0.0
             scan_errors: list[str] = []
@@ -652,6 +645,15 @@ def index_status(*, refresh: bool = False) -> dict:
                         name, newer_than=sub_wm, tie=tie, conn=conn)
                     recent += stats["newer_than"]
                     scan_errors.extend(stats["scan_errors"])
+                    # Backward clock step, not yet rescanned: files written
+                    # during the step sit BELOW the watermark — the estimate
+                    # would read clean, so surface the condition explicitly
+                    # until the next index pass's full subdir rescan fixes it.
+                    if sub_wm > 0 and stats["newest_mtime"] is not None \
+                            and stats["newest_mtime"] < sub_wm - 1.0:
+                        scan_errors.append(
+                            f"INBOX/{sub}: dir mtime below watermark (clock"
+                            " stepped backward — rescan pending)")
                     if stats["newest_mtime"]:
                         newest_file = max(newest_file, stats["newest_mtime"])
                 newest_indexed = conn.execute(
