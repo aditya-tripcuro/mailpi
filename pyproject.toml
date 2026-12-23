@@ -1,8 +1,10 @@
 [project]
 name = "mailpi"
 version = "0.1.0"
-description = "mailpi — self-hosted multi-account mail workstation with web UI, API and MCP for agents"
+description = "Mailpi by Tripcuro — self-hosted multi-account mail workstation with web UI, API and MCP for agents"
 requires-python = ">=3.13"
+license = {text = "Apache-2.0"}
+authors = [{name = "Tripcuro"}]
 dependencies = [
     "fastapi>=0.136,<0.137",
     "uvicorn[standard]>=0.47,<0.48",
@@ -22,6 +24,11 @@ dev = [
     "pytest>=9.1,<9.2",
     "pytest-asyncio>=1.4,<1.5",
 ]
+
+[project.urls]
+Homepage = "https://github.com/tripcuro/mailpi"
+Repository = "https://github.com/tripcuro/mailpi"
+Security = "https://github.com/tripcuro/mailpi/blob/main/SECURITY.md"
 
 [build-system]
 requires = ["hatchling"]

@@ -15,6 +15,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
 from .. import accounts as accounts_mod
+from .. import __version__, branding
 from .. import auth, config, db, himalaya, intelligence, maildir
 from .. import search as search_mod
 from .. import sanitize as sanitize_mod
@@ -38,6 +39,8 @@ def _csrf_token(request) -> str:
 
 
 templates.env.globals["csrf_token"] = _csrf_token
+templates.env.globals["brand"] = branding
+templates.env.globals["mailpi_version"] = __version__
 
 
 def _himalaya_detail(exc: Exception) -> str:

@@ -35,3 +35,4 @@ connect-mcp-prompt.md
 scripts/mailpi-last-hour.py
 scripts/triage_last_hour.py
 scripts/triage_lasthour_maildir.py
+HANDOVER.md

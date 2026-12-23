@@ -64,12 +64,12 @@ freshness signal, and everything it did is now `index_status` + Tier 2.
 
 ## Proposed Hermes config (stdio, same host)
 
-`/home/aditya/.hermes/config.yaml` → `mcp_servers.mailpi`:
+`~/.hermes/config.yaml` → `mcp_servers.mailpi`:
 
 ```yaml
 mcp_servers:
   mailpi:
-    command: /home/aditya/mailpi-live/.venv/bin/python
+    command: ~/mailpi/.venv/bin/python
     args: ["-m", "mailpi.mcp_server"]
     env:
       MAILPI_MCP_TOKEN: "<hermes-read token plaintext>"

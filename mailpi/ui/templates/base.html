@@ -2,21 +2,26 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <title>{% block title %}Mailpi{% endblock %}</title>
   <link rel="stylesheet" href="/static/app.css">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <meta name="theme-color" content="{{ brand.THEME_COLOR }}">
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/icons/favicon-32.png">
+  <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
   <script src="/static/htmx.min.js"></script>
   <script src="/static/csrf.js" defer></script>
   <script src="/static/compose.js" defer></script>
   <script src="/static/keyboard.js" defer></script>
   <script src="/static/prefetch.js" defer></script>
+  <script src="/static/sw-register.js" defer></script>
 </head>
 <body{% if active_nav == 'inbox' %} class="body-inbox"{% endif %}{% if selected_account %} data-active-account="{{ selected_account }}"{% endif %}{% set _csrf = csrf_token(request) %}{% if _csrf %} hx-headers='{"X-Mailpi-CSRF": "{{ _csrf }}"}'{% endif %}>
   {% block chrome %}
   {% if user %}
   <nav class="topnav">
     <div class="topnav-inner">
-      <a class="brand" href="/ui/inbox" title="Mailpi">M</a>
+      <a class="brand" href="/ui/inbox" title="{{ brand.BRAND_FULL }}">{{ brand.PRODUCT_NAME }}</a>
       {% if active_nav == 'inbox' %}
       <form class="topbar-search" action="/ui/inbox" method="get" role="search">
         <input type="hidden" name="account" value="{{ selected_account or '' }}">
@@ -85,6 +90,10 @@
   <main class="container">
     {% block content %}{% endblock %}
   </main>
+  <footer class="app-footer">
+    <span>{{ brand.BRAND_FULL }}</span> · <span>v{{ mailpi_version }}</span> ·
+    <a href="{{ brand.REPO_URL }}" rel="noopener">GitHub</a>
+  </footer>
   <dialog id="kbd-help" class="kbd-help-dialog" aria-label="Keyboard shortcuts">
     <form method="dialog" class="kbd-help-form">
       <h2 class="kbd-help-title">Keyboard shortcuts</h2>

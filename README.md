@@ -1,4 +1,4 @@
-# mailpi — self-hosted mail workstation
+# Mailpi — self-hosted mail workstation, by Tripcuro
 
 A self-hosted, multi-account email workstation for a Raspberry Pi. It mirrors
 your IMAP accounts into local Maildirs with `mbsync`, serves a fast
@@ -6,6 +6,8 @@ server-rendered web UI, exposes a bearer-auth JSON API and an MCP server for
 LLM agents, keeps a local SQLite FTS5 full-text index, classifies/summarizes
 mail with an LLM, auto-builds contact profiles, and emits HMAC-signed
 webhooks on new mail.
+
+Mailpi is built and maintained by [Tripcuro](https://tripcuro.com). Apache-2.0 licensed.
 
 ```
 IMAP (Gmail/Workspace)                    Raspberry Pi
@@ -31,6 +33,61 @@ Key properties:
 - **Local-only deletes** — the age-based prune never propagates deletions
   upstream; Gmail keeps everything.
 
+## Install in one command
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/tripcuro/mailpi/main/scripts/install.sh | bash
+```
+
+Prefer to read it first (recommended):
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/tripcuro/mailpi/main/scripts/install.sh
+less install.sh      # read it
+bash install.sh
+```
+
+The installer **never uses `sudo`** and never touches your data or secrets.
+Until signed releases land (tracked as a follow-up), the trust anchor is
+honest, not cryptographic: GitHub's TLS for the download, plus the fact that
+the script is short and readable — which is exactly why the two-step form
+above exists. (The URL points at `main` and is only live once this repo is
+public.)
+
+**What it does:**
+
+- Checks your environment: refuses to run as root, requires Linux and a
+  user systemd session.
+- Checks dependencies: `git`, `curl`, and `mbsync` are required (exits with
+  the exact `sudo apt install ...` line if missing); `himalaya` is optional
+  (warns if absent — sync/read still work, send/flag need it); offers to
+  install `uv` via its official installer if it's missing.
+- Clones the repo to `~/mailpi` (or reuses an existing checkout there).
+- Runs `uv sync` to provision the venv.
+- Installs and enables the 5 systemd user units (`mailpi-web`, `mbsync.timer`,
+  `mailpi-prune.timer`, `mailpi-maintenance.timer`, `mailpi-index.timer`) plus
+  lingering, so it survives logout and starts at boot.
+- Waits for the web service to become healthy, prints your setup URL and the
+  bootstrap-token path, then runs `mailpi-doctor` as an acceptance check.
+
+**Flags:**
+
+| Flag | What |
+|---|---|
+| `--dry-run` | Print every action, write nothing |
+| `--yes` | Non-interactive (auto-accepts installing `uv`); the exact `uv` installer command and its source URL are still printed first either way |
+| `--repo URL` | Clone source (default `https://github.com/tripcuro/mailpi`) |
+| `--branch NAME` | Clone branch (default `main`) |
+| `--no-doctor` | Skip the final `mailpi-doctor` acceptance run |
+
+Exit codes: `0` success · `1` install/doctor failure · `2` missing dependency ·
+`3` unsupported environment · `4` conflict/refusal.
+
+**What it never does:** no `sudo`; never overwrites your mail data, secrets,
+or `~/.config/isyncrc`; any systemd unit it would replace is backed up first.
+
+Already cloned? Run `bash scripts/install.sh` from the checkout.
+
 ## Layout
 
 ```
@@ -52,7 +109,7 @@ Runtime data: `~/.local/share/mailpi/` (app.db, secret.key), `~/.config/mailpi/`
 (secrets/, sync-hook.token), `~/.config/isyncrc` + `~/.config/himalaya/config.toml`
 (generated, rewritten atomically on account changes), `~/Mail/` (the mirror).
 
-## Install / run
+## Manual install
 
 ```bash
 # deps + venv
@@ -85,6 +142,10 @@ Everything else follows: `bin/mailpi-sync-hook` posts to
 `http://127.0.0.1:<port>` (loopback, no TLS needed), the API base URL is your
 tailnet HTTPS URL, and `tailscale funnel` can expose it publicly if you want
 (the auth layers are designed for it).
+
+**Install to your phone:** open the tailnet HTTPS URL in Chrome (Android) or
+Safari (iOS), then "Add to Home Screen". The iOS installed app uses a
+separate cookie store from Safari, so you'll need one fresh login inside it.
 
 ## Environment variables
 
@@ -207,6 +268,41 @@ can verify the window instead of assuming it. Invalid filter values return
 `mid` (durable id → `/api/messages/by-mid/{mid}`) and `uid` (for
 flag/move). Check `/api/index-status` before trusting a windowed search: an
 unindexed message is invisible to every search path.
+
+## Connect your agent in 5 minutes
+
+1. **Mint a token** (read scope covers triage/search):
+   ```bash
+   bin/mailpi-token mint my-agent read
+   ```
+   Or use the single-use, 24h bootstrap token written on first boot at
+   `~/.local/share/mailpi/bootstrap-token`.
+
+2. **Connect:**
+   ```bash
+   # Same host as the Pi (recommended — no token in client configs):
+   echo '<token>' > ~/.config/mailpi/agent.token && chmod 600 ~/.config/mailpi/agent.token
+   claude mcp add mailpi -- /path/to/mailpi/.venv/bin/python -m mailpi.mcp_server
+
+   # From another machine over SSH: env vars set locally do NOT cross the SSH
+   # boundary — use the token FILE on the Pi (above), not -e MAILPI_MCP_TOKEN.
+   claude mcp add mailpi -- ssh <pi> /path/to/mailpi/.venv/bin/python -m mailpi.mcp_server
+   ```
+
+3. **Verify (trusted search workflow):**
+   1. `index_status` — freshness gate (unindexed mail is invisible to search).
+   2. `search_messages(query="since:1h")` — verify `filters_applied`, use
+      `mid`/`uid` from hits.
+   3. `read_message_by_mid(mid)` — rebuild-proof, survives folder moves.
+   4. `flag_message`/`move_message` with the hit's `uid` + `account` + `folder`.
+
+4. **Smoke test:**
+   ```bash
+   curl -s -H "Authorization: Bearer $MAILPI_TOKEN" "$BASE/api/health"
+   ```
+
+Full token-security details, scopes, and the complete tool list are in the
+`## MCP server` section below.
 
 ## MCP server (Claude Code, Codex, Cursor, …)
 

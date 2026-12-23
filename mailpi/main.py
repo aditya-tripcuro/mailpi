@@ -13,12 +13,12 @@ logging.basicConfig(
     stream=sys.stderr,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
-from fastapi.responses import RedirectResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from . import __version__, accounts as accounts_mod, auth, config, db
+from . import __version__, accounts as accounts_mod, auth, branding, config, db
 from .api.accounts import router as api_accounts_router
 from .api.classify import router as api_classify_router
 from .api.entities import router as api_entities_router
@@ -114,6 +114,8 @@ class ForceRotationMiddleware(BaseHTTPMiddleware):
         "/docs",
         "/redoc",
         "/openapi.json",
+        "/manifest.webmanifest",
+        "/sw.js",
     }
 
     async def dispatch(self, request: Request, call_next):
@@ -418,6 +420,35 @@ def root(request: Request):
     if not user:
         return RedirectResponse(url="/ui/login", status_code=303)
     return RedirectResponse(url="/ui/inbox", status_code=303)
+
+
+@app.get("/manifest.webmanifest")
+def manifest():
+    data = {
+        "name": branding.BRAND_FULL,
+        "short_name": branding.PRODUCT_NAME,
+        "description": branding.TAGLINE,
+        "id": "/",
+        "start_url": "/ui/inbox",
+        "scope": "/",
+        "display": "standalone",
+        "background_color": branding.BACKGROUND_COLOR,
+        "theme_color": branding.THEME_COLOR,
+        "icons": [
+            {"src": "/static/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+            {"src": "/static/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+            {"src": "/static/icons/icon-maskable-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable"},
+            {"src": "/static/icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
+        ],
+    }
+    return JSONResponse(data, media_type="application/manifest+json", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/sw.js")
+def service_worker():
+    src = (STATIC_DIR / "sw.js").read_text(encoding="utf-8")
+    src = src.replace("__MAILPI_VERSION__", __version__)
+    return Response(src, media_type="text/javascript", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/healthz")
